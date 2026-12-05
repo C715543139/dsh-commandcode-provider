@@ -33,6 +33,7 @@ import { httpOrigin, transportFailureReason } from './transport-failure.ts'
 import { bilingual, MAX_TRUSTED_RESET_MS, parseProviderError, generateHttpError, parseRetryAfterMs, classifyAccountRejection, isUpgradeRequiredError, isMessagesPermissionRejection, type AccountRotationReason } from './provider-errors.ts'
 export type { AccountRotationReason } from './provider-errors.ts'
 import { ownedResponseStream, settleStreamResponse, responseIdentifiers, failureWithRequestId, type CommandCodeProtocol, type ResponseMetadata } from './stream-response.ts'
+import { inlineGoogleSchemaRefs, isGoogleModel, stripSurrogatePatterns } from './tool-schema.ts'
 
 import type { AttachmentStore, ImageAttachmentRef, RequestImageAttachment } from '@deepseek-ai/dsh-attachment'
 
@@ -146,7 +147,15 @@ type GenerateOptions = Omit<HarnessGenerateOptions, 'purpose'> & { purpose?: str
 // `tencent/hy4-preview` from its negated ZDR set, matching the catalog's flip to
 // `zdr:true`; that pair is the only snapshot movement on the wire side and is
 // recorded in `./capabilities.ts`.
-export const COMMAND_CODE_CLI_VERSION = '1.89.3'
+//
+// The 2026-12-03 move to 1.94.0 is bookkeeping again. The release itself is
+// sessions-messaging between local CLI sessions, a no-account start for BYOK
+// providers (`ctrl+o` at sign-in) and a fix for a project folder steering the
+// CLI before it is trusted; 1.93.6 adds `/autocompact` and per-turn ACP usage.
+// None of it reaches this adapter's route, headers or chat body: the
+// `x-command-code-version` bump is the whole wire-side change. The three new
+// catalog rows and the one retirement are snapshot data in `./capabilities.ts`.
+export const COMMAND_CODE_CLI_VERSION = '1.94.0'
 export const DEFAULT_API_BASE = 'https://api.commandcode.ai'
 
 /**
@@ -479,6 +488,7 @@ const SCHEMA_NORMALIZE_MAX_DEPTH = 4
  * stay identical for the life of a turn: identity is an exact key.
  */
 const TOOL_SCHEMA_CACHE = new WeakMap<object, Record<string, unknown>>()
+const GOOGLE_TOOL_SCHEMA_CACHE = new WeakMap<object, Record<string, unknown>>()
 
 /**
  * Whether a type-less node is object-shaped enough to be one with the type
@@ -593,12 +603,16 @@ function mergeCombinatorBranches(
  * `$ref`/combinator branches are reached through {@link normalizeToolParameters}
  * and are not memoized; only the root is asked for on a hot path.
  */
-function toolParametersSchema(parameters: unknown): Record<string, unknown> {
-  if (!isRecord(parameters)) return normalizeToolParameters(parameters, 0)
-  const cached = TOOL_SCHEMA_CACHE.get(parameters)
+function toolParametersSchema(parameters: unknown, model?: string): Record<string, unknown> {
+  const google = isGoogleModel(model)
+  const sanitize = (root: Record<string, unknown>): Record<string, unknown> =>
+    stripSurrogatePatterns(google ? inlineGoogleSchemaRefs(root) : root)
+  if (!isRecord(parameters)) return sanitize(normalizeToolParameters(parameters, 0))
+  const cache = google ? GOOGLE_TOOL_SCHEMA_CACHE : TOOL_SCHEMA_CACHE
+  const cached = cache.get(parameters)
   if (cached !== undefined) return cached
-  const normalized = normalizeToolParameters(parameters, 0)
-  TOOL_SCHEMA_CACHE.set(parameters, normalized)
+  const normalized = sanitize(normalizeToolParameters(parameters, 0))
+  cache.set(parameters, normalized)
   return normalized
 }
 
@@ -1581,6 +1595,14 @@ export interface CommandCodeConnectionOptions {
    */
   offloadSeenImagesForCache?: boolean
   /**
+   * Effort level session-title auxiliary calls ask for (default `off`; issue
+   * #88). `low` exists because the Messages wire has no `off`, and `inherit`
+   * hands the decision back to the caller. The level is still subject to
+   * {@link effortOnWire}, so a policy the route cannot express degrades to
+   * "omit the field" rather than to an invalid body.
+   */
+  titleEffort?: SessionTitleEffort
+  /**
    * Whether the picker hides models above the account's subscription tier
    * (default true). The filter fails open: unknown plan, billing-endpoint
    * failure, a positive on-demand credit balance, or an unmapped model all
@@ -2084,8 +2106,15 @@ interface GenerateCallFacts {
    * `omitOutputTokens()`.
    */
   omitMaxTokens: boolean
-  /** Validated reasoning effort, or undefined when unset/unsupported. */
-  reasoningEffort: string | undefined
+  /**
+   * The effort level this call intends to send, or undefined for "unset".
+   *
+   * This is the INTENT, not the wire value: which levels a body may carry also
+   * depends on the transport, so each body builder resolves it through
+   * `effortOnWire()` with its own wire. Keep the distinction when adding a
+   * transport — an intent that is legal on one wire can be refused by another.
+   */
+  effortIntent: string | undefined
   /**
    * True when the model publishes selectable effort levels, i.e. when thinking
    * is a choice this route can express. A model that neither offers levels nor
@@ -2210,12 +2239,92 @@ function temperatureField(options: GenerateOptions): Record<string, number> {
   return { temperature: options.temperature ?? 0.3 }
 }
 
+/**
+ * Which wire a body is being built for. `chat` is
+ * `/provider/v1/chat/completions`, `cli` is `/alpha/generate`, `messages` is
+ * `/provider/v1/messages`.
+ */
+type EffortTransport = 'chat' | 'cli' | 'messages'
+
+/**
+ * Levels `/provider/v1/messages` accepts in `output_config.effort`. Measured
+ * 2026-09-29 on DeepSeek's Messages API: `low | medium | high | xhigh | max`,
+ * with no `none` and no `off` (see `buildMessagesBody`'s doc comment).
+ */
+const MESSAGES_WIRE_EFFORTS: readonly string[] = ['low', 'medium', 'high', 'xhigh', 'max']
+
+/**
+ * The effort level one body may actually carry.
+ *
+ * Two facts decide it, and neither substitutes for the other: the model
+ * snapshot (`KNOWN_EFFORTS`) says whether the level exists for this model at
+ * all, and the transport says whether its own field accepts that spelling.
+ * `off` is a real DeepSeek V4 level on the two `reasoning_effort` transports
+ * and is absent from `output_config.effort`, so one model can be served by a
+ * catalog that routes it to Messages while its snapshot still publishes
+ * `off` — the request that leaves with `off` on that wire is refused with
+ * HTTP 400 `invalid_request_error` (measured 2026-11-25 on
+ * `deepseek/deepseek-v4.1-flash`).
+ *
+ * @param intent - the level the call site asked for, or undefined for "unset".
+ * @param model - catalog model id, keyed into the snapshot.
+ * @param transport - wire the body is being built for.
+ * @returns the level to send, or undefined to omit the field entirely.
+ */
+function effortOnWire(intent: string | undefined, model: string, transport: EffortTransport): string | undefined {
+  if (intent === undefined) return undefined
+  if (!KNOWN_EFFORTS[model]?.includes(intent)) return undefined
+  if (transport !== 'messages') return intent
+  return MESSAGES_WIRE_EFFORTS.includes(intent) ? intent : undefined
+}
+
+/**
+ * Effort level the session-title auxiliary call asks for.
+ *
+ * `off` (default) keeps #88's contract: 64 output tokens cannot survive a
+ * thinking stage, so a model that publishes `off` is asked to skip it.
+ * `low` asks for the cheapest level that every transport accepts (the Messages
+ * wire has no `off`), at the cost of some thinking tokens. `inherit` leaves the
+ * decision to the caller.
+ */
+export type SessionTitleEffort = 'off' | 'low' | 'inherit'
+
+/**
+ * Resolve the title call's intent from the configured policy.
+ *
+ * `off` deliberately falls back to the caller's choice when the model does not
+ * publish the level: that is the pre-existing behavior, and replacing it with a
+ * silent drop would change what non-DeepSeek models send. `low` does not fall
+ * back — an explicit request for a level the model does not publish must not
+ * turn into some other level.
+ *
+ * @param policy - configured title policy; undefined reads as `off`.
+ * @param supported - the model's published levels, or undefined when unknown.
+ * @param requested - the caller's own effort, used by `inherit` and as the
+ *   `off` fallback.
+ * @returns the intent for the title call.
+ */
+function titleEffortIntent(
+  policy: SessionTitleEffort | undefined,
+  supported: readonly string[] | undefined,
+  requested: string | undefined,
+): string | undefined {
+  switch (policy ?? 'off') {
+    case 'inherit': return requested
+    case 'low': return supported?.includes('low') ? 'low' : undefined
+    case 'off': return supported?.includes('off') ? 'off' : requested
+    /* v8 ignore next -- closed union exhaustiveness guard */
+    default: return requested
+  }
+}
+
 /** Build the legacy CLI (`/alpha/generate`) request body for one call. */
 async function buildCliBody(
   options: GenerateOptions,
   connection: CommandCodeConnectionOptions,
-  facts: Pick<GenerateCallFacts, 'maxTokens' | 'omitMaxTokens' | 'reasoningEffort' | 'systemText' | 'readImage'>,
+  facts: Pick<GenerateCallFacts, 'maxTokens' | 'omitMaxTokens' | 'effortIntent' | 'systemText' | 'readImage'>,
 ): Promise<Record<string, unknown>> {
+  const effort = effortOnWire(facts.effortIntent, options.model, 'cli')
   return {
     config: {
       workingDir: connection.workingDir,
@@ -2248,7 +2357,7 @@ async function buildCliBody(
         type: 'function',
         name: tool.name,
         description: tool.description,
-        input_schema: toolParametersSchema(tool.parameters),
+        input_schema: toolParametersSchema(tool.parameters, options.model),
       })),
       system: cliSystem(facts.systemText),
       // Omitted entirely when the user asked for it (issue #74): an absent
@@ -2257,7 +2366,7 @@ async function buildCliBody(
       ...(facts.omitMaxTokens ? {} : { max_tokens: facts.maxTokens }),
       ...temperatureField(options),
       stream: true,
-      ...(facts.reasoningEffort ? { reasoning_effort: facts.reasoningEffort } : {}),
+      ...(effort === undefined ? {} : { reasoning_effort: effort }),
     },
     threadId: cliThreadId(options.sessionId),
   }
@@ -2266,8 +2375,9 @@ async function buildCliBody(
 /** Build the documented Provider Chat Completions request body for one call. */
 async function buildOpenAIBody(
   options: GenerateOptions,
-  facts: Pick<GenerateCallFacts, 'maxTokens' | 'omitMaxTokens' | 'reasoningEffort' | 'systemText' | 'readImage'>,
+  facts: Pick<GenerateCallFacts, 'maxTokens' | 'omitMaxTokens' | 'effortIntent' | 'systemText' | 'readImage'>,
 ): Promise<Record<string, unknown>> {
+  const effort = effortOnWire(facts.effortIntent, options.model, 'chat')
   const openAiMessages = [
     ...(facts.systemText ? [{ role: 'system', content: facts.systemText }] : []),
     ...(await messagesToOpenAI(options.messages, facts.readImage)),
@@ -2277,7 +2387,7 @@ async function buildOpenAIBody(
     function: {
       name: tool.name,
       description: tool.description,
-      parameters: toolParametersSchema(tool.parameters),
+      parameters: toolParametersSchema(tool.parameters, options.model),
     },
   }))
   return {
@@ -2287,7 +2397,7 @@ async function buildOpenAIBody(
     ...(facts.omitMaxTokens ? {} : { max_tokens: facts.maxTokens }),
     ...temperatureField(options),
     stream: true,
-    ...(facts.reasoningEffort ? { reasoning_effort: facts.reasoningEffort } : {}),
+    ...(effort === undefined ? {} : { reasoning_effort: effort }),
   }
 }
 
@@ -2323,8 +2433,12 @@ async function buildOpenAIBody(
  */
 async function buildMessagesBody(
   options: GenerateOptions,
-  facts: Pick<GenerateCallFacts, 'maxTokens' | 'reasoningEffort' | 'selectableEffort' | 'systemText' | 'readImage'>,
+  facts: Pick<GenerateCallFacts, 'maxTokens' | 'effortIntent' | 'selectableEffort' | 'systemText' | 'readImage'>,
 ): Promise<Record<string, unknown>> {
+  // `off` is a real level on the two `reasoning_effort` transports and is
+  // absent from this endpoint's `output_config.effort`, so the same intent is
+  // legal in a chat body and refused here; see {@link effortOnWire.}
+  const effort = effortOnWire(facts.effortIntent, options.model, 'messages')
   const body: Record<string, unknown> = {
     model: options.model,
     // Always sent, even under `maxOutputTokens: 0` (issue #74): this endpoint
@@ -2353,14 +2467,14 @@ async function buildMessagesBody(
       cache_control: EPHEMERAL_CACHE_CONTROL,
     }]
   }
-  if (facts.reasoningEffort) body.output_config = { effort: facts.reasoningEffort }
+  if (effort !== undefined) body.output_config = { effort }
   const tools: Record<string, unknown>[] = (options.tools ?? []).map((tool) => ({
     name: tool.name,
     description: tool.description,
     // The gateway rejects a tool whose root schema is not `type: 'object'`
     // (`tools.0.custom.input_schema.type: Field required`), so the same
     // normalization the other transports use applies here.
-    input_schema: toolParametersSchema(tool.parameters),
+    input_schema: toolParametersSchema(tool.parameters, options.model),
   }))
   if (tools.length > 0) {
     // The last declaration is the one that closes the cached tools prefix;
@@ -2737,8 +2851,8 @@ export class CommandCodeAdapter<C extends CommandCodeConnectionOptions = Command
   /**
    * The official executor owns backoff and provider reset waits. Its high
    * route-wide cap lets a confirmed `RATE_LIMIT` window recover in-session;
-   * our request-error listener limits `SERVER`/`TIMEOUT`/`EMPTY_RESPONSE`/
-   * `THROTTLED` to three retries and `TRANSPORT` to its separate budget.
+   * our request-error listeners limit `SERVER`/`TIMEOUT`/`EMPTY_RESPONSE`/
+   * `REASONING_LIMIT`/`THROTTLED` to three retries and `TRANSPORT` to its separate budget.
    * Waits double from 500 ms and cap at 15 minutes (±10% jitter). Permanent failures
    * (an invalid key's `INVALID_CREDENTIAL`, `UNSUPPORTED_CONTENT`, plan
    * rejections) are absent from the whitelist and surface immediately instead
@@ -3219,6 +3333,25 @@ export class CommandCodeAdapter<C extends CommandCodeConnectionOptions = Command
   }
 
   /**
+   * 401 二次核实：在把账户永久标为 `invalid-credential` 之前直连查一次 `/alpha/whoami`（不走共享缓存）。
+   * 仅当 whoami 明确返回 2xx 时判定密钥仍然有效，避免偶发网关 401 误伤正常账号。
+   */
+  private async isAccountKeyAlive(
+    apiBase: string,
+    apiKey: string,
+    timeoutMs: number,
+    signal: AbortSignal | undefined,
+  ): Promise<boolean> {
+    if (signal?.aborted) return false
+    try {
+      const answer = await this.accountJsonGet(apiBase, apiKey, '/alpha/whoami', Math.min(timeoutMs, 5_000), false)
+      return answer.status >= 200 && answer.status < 300 && answer.record !== undefined
+    } catch {
+      return false
+    }
+  }
+
+  /**
    * The billing facts behind the picker's plan filter, mirroring the CLI's
    * `createBilling` flow: whoami yields the org id, then the subscriptions
    * and credits endpoints answer in parallel. The plan id is honored only
@@ -3284,13 +3417,35 @@ export class CommandCodeAdapter<C extends CommandCodeConnectionOptions = Command
   }
 
   /**
-   * True when the catalog routes `model` to `/provider/v1/messages`.
+   * True when the catalog serves `model` ONLY through `/provider/v1/messages`.
    *
-   * The catalog's own `supported_endpoints` is authoritative (it is what
-   * upstream publishes per model); `requiresMessagesEndpoint()` — the
-   * `claude-*` prefix rule — is the fallback for a catalog entry that carries
-   * no route list, which is the shape every pre-1.55 cache file has.
+   * The catalog's `supported_endpoints` is authoritative (it is what upstream
+   * publishes per model); `requiresMessagesEndpoint()` — the `claude-*` prefix
+   * rule — is the fallback for a catalog entry that carries no route list,
+   * which is the shape every pre-1.55 cache file has.
+   *
+   * Models whose catalog entry lists `/messages` WITHOUT `/chat/completions`
+   * are Messages-only (the Claude family): Chat Completions refuses them with
+   * HTTP 400, so they take `/provider/v1/messages` even when `protocol: 'openai'`
+   * is requested.
+   *
+   * Models that advertise BOTH `/messages` and `/chat/completions` (e.g.
+   * `deepseek/deepseek-v4.1-flash`) still prefer `/provider/v1/messages` under
+   * `auto` routing because `/provider/v1/chat/completions` does not populate or
+   * report prompt cache hits for them (0% hit rate vs ~98.5% on `/messages`,
+   * ~14x cost — issue #142). Rare DSML tool-call leaks on the Messages layer
+   * (#139) are instead caught and rejected for retry at the stream boundary in
+   * `src/stream-response.ts`, while an explicit `protocol: 'openai'` preference
+   * is still honoured for dual-endpoint models.
    */
+  private isMessagesOnly(model: string, entry?: CommandCodeModel): boolean {
+    if (entry !== undefined && entry.supportedEndpoints.length > 0) {
+      const endpoints = entry.supportedEndpoints
+      return endpoints.includes('/messages') && !endpoints.includes('/chat/completions')
+    }
+    return requiresMessagesEndpoint(model)
+  }
+
   private routesToMessages(model: string, entry?: CommandCodeModel): boolean {
     if (entry !== undefined && entry.supportedEndpoints.length > 0) {
       return entry.supportedEndpoints.includes('/messages')
@@ -3321,8 +3476,9 @@ export class CommandCodeAdapter<C extends CommandCodeConnectionOptions = Command
   private resolveProtocol(connection: C, apiKey: string, model: string, entry?: CommandCodeModel): CommandCodeProtocol {
     const { apiBase, protocol: forced } = connection
     if (forced === 'cli') return forced
+    if (this.isMessagesOnly(model, entry)) return 'messages'
+    if (forced === 'openai' || forced === 'messages') return forced
     if (this.routesToMessages(model, entry)) return 'messages'
-    if (forced === 'openai') return forced
     const cached = this.cachedProtocol(apiBase, apiKey)
     if (cached !== undefined) return cached
     if (this.cachedBillingTierWeight(apiBase, apiKey) === GO_TIER_WEIGHT) {
@@ -3667,22 +3823,15 @@ export class CommandCodeAdapter<C extends CommandCodeConnectionOptions = Command
     const builtMaxTokens = maxTokens
 
     const supported = KNOWN_EFFORTS[options.model]
-    // 标题调用默认只有 64 个输出词元，先思考可能耗尽预算而没有正文（问题 #88）。
-    // 仅在模型明确声明支持关闭思考时覆盖本次选择；普通对话、压缩及其他模型沿用原策略。
-    const effort = options.purpose === 'session-title' && supported?.includes('off')
-      ? 'off' : options.reasoningEffort as string | undefined
-    // `off` carries two meanings, and only the snapshot tells them apart. The
-    // host passes it as "no reasoning strength requested" — the Messages
-    // transport's `output_config.effort` has no `none`, so it must send no
-    // `output_config` at all (measured, see docs/agent-reference/
-    // adapter-protocol.md). But since command-code@1.73.3 the DeepSeek V4 line
-    // publishes `off` as a real level, and the official CLI sends it verbatim
-    // as `reasoning_effort:"off"` (its body builder spreads the effort
-    // whenever it is a non-empty string) instead of dropping the field. So a
-    // model that LISTS `off` gets it on the wire; every other model keeps
-    // dropping it, which is what the unsupported-effort path relies on.
-    const declared = effort !== undefined && supported?.includes(effort) ? effort : undefined
-    const reasoningEffort = effort === 'off' && declared === undefined ? undefined : declared
+    // The intention for this call. Which level may actually travel is decided
+    // per body by {@link effortOnWire}, which pairs the snapshot with the wire
+    // the body is being built for. Keeping the steps apart is what lets `off`
+    // reach the two `reasoning_effort` transports — where it is a real DeepSeek
+    // V4 level and where #88 depends on it — and stay out of the Messages body,
+    // whose `output_config.effort` has no such value.
+    const effortIntent = options.purpose === 'session-title'
+      ? titleEffortIntent(connection.titleEffort, supported, options.reasoningEffort as string | undefined)
+      : options.reasoningEffort as string | undefined
 
     const systemText = [
       options.system ?? '',
@@ -3715,7 +3864,7 @@ export class CommandCodeAdapter<C extends CommandCodeConnectionOptions = Command
       const facts = {
         maxTokens,
         omitMaxTokens,
-        reasoningEffort,
+        effortIntent,
         // Reuse the lookup `stream()` already did: a model with no effort
         // levels offers nothing for the thinking switch to control.
         selectableEffort: supported !== undefined && supported.length > 0,
@@ -3733,7 +3882,11 @@ export class CommandCodeAdapter<C extends CommandCodeConnectionOptions = Command
 
     const provisionalProtocol: CommandCodeProtocol = connection.protocol === 'cli'
       ? 'cli'
-      : this.routesToMessages(options.model, modelEntry) ? 'messages' : 'openai'
+      : this.isMessagesOnly(options.model, modelEntry)
+        ? 'messages'
+        : connection.protocol === 'openai' || connection.protocol === 'messages'
+          ? connection.protocol
+          : this.routesToMessages(options.model, modelEntry) ? 'messages' : 'openai'
     const finishCredentials = timing.phase('credentials')
     const credentials = this.deps.resolveApiKey(connection, options.model)
     // 两条路径都可能在对方完成前失败；先挂处理器，避免其中一条的拒绝变成未处理
@@ -3817,6 +3970,8 @@ export class CommandCodeAdapter<C extends CommandCodeConnectionOptions = Command
         // its status: the silence being measured is over.
         this.headerTimeoutStreaks.delete(options.sessionId ?? GLOBAL_HEADER_TIMEOUT_KEY)
         responseMetadata = { protocol, headers: responseIdentifiers(response.headers) }
+        const traceEffort = protocol === 'messages' ? recordOrEmpty(body.output_config).effort
+          : protocol === 'cli' ? recordOrEmpty(body.params).reasoning_effort : body.reasoning_effort
         trace.record('response', {
           protocol,
           endpoint: protocolEndpoint(protocol, connection.apiBase),
@@ -3824,7 +3979,7 @@ export class CommandCodeAdapter<C extends CommandCodeConnectionOptions = Command
           attempt: attemptNumber,
           accountsTried: tried.size,
           maxTokens,
-          ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+          ...(typeof traceEffort === 'string' ? { reasoningEffort: traceEffort } : {}),
           headers: responseMetadata.headers,
         })
       },
@@ -3937,7 +4092,17 @@ export class CommandCodeAdapter<C extends CommandCodeConnectionOptions = Command
           && options.signal?.aborted !== true
           && tried.size < MAX_ACCOUNT_ROTATIONS
         ) {
-          const next = await rotate(apiKey, rejection.reason, connection, options.model, {
+          let rotationReason = rejection.reason
+          if (rotationReason === 'invalid-credential') {
+            const alive = await this.isAccountKeyAlive(
+              connection.apiBase,
+              apiKey,
+              connection.requestTimeoutMs,
+              options.signal,
+            )
+            if (alive) rotationReason = 'unavailable'
+          }
+          const next = await rotate(apiKey, rotationReason, connection, options.model, {
             tried: [...tried],
             ...(rejection.resetAtMs !== undefined && { resetAtMs: rejection.resetAtMs }),
           })
@@ -4019,6 +4184,7 @@ export class CommandCodeAdapter<C extends CommandCodeConnectionOptions = Command
     const { response, cleanup } = connected
     yield* settleStreamResponse(response, {
       protocol, signal: options.signal, maxTokens,
+      hasTools: (requestOptions.tools?.length ?? 0) > 0,
       apiBase: connection.apiBase, streamIdleTimeoutMs: connection.streamIdleTimeoutMs,
       cleanup, trace, timing, responseMetadata,
     })

@@ -20,7 +20,6 @@ import {
   IconPlusOutlineRegular,
   IconRefreshOutlineRegular,
   IconRightUpOutlineRegular,
-  IconSearchOutlineRegular,
   IconShieldOutlineRegular,
   IconTrashOutlineRegular,
   IconWarningOutlineRegular,
@@ -48,8 +47,11 @@ import {
   buildModelSelectOptions,
   catalogIsReady,
   groupModelSelectOptions,
+  groupSelectionState,
+  invertModelSelection,
   staleModelIds,
   tierHeadingFor,
+  toggleModelGroupSelection,
   toggleModelSelection,
 } from './model-select.ts'
 import type { UsagePageState } from './usage.ts'
@@ -69,6 +71,7 @@ import { isGoatQuotaTier, quotaRatio, quotaValue } from '../quota-model.ts'
 import { PLAN_LABELS } from '../plan-tiers.ts'
 import { PLUGIN_RELEASES_URL, PLUGIN_VERSION } from './version.ts'
 import { checkForUpdate, localStorageUpdateStore } from './update.ts'
+import type { PluginUpdateState, PluginUpdateTarget } from './plugin-upgrade.ts'
 import { expandGroups, localStorageFoldStore, type FoldGroup, type FoldState } from './group-fold.ts'
 
 type NoticeTone = 'neutral' | 'success' | 'warn' | 'error'
@@ -135,6 +138,12 @@ export interface CommandCodeSettingsProps {
   refreshUsage(): void
   refreshUsageAuto(): void
   openAnalytics?(): boolean
+  useCommandCodePluginNavigation<T>(selector: (available: boolean) => T): T
+  useCommandCodePluginUpdate<T>(selector: (update: PluginUpdateState) => T): T
+  useRemoteAccess?(action: 'pluginManager/updateBundle'): boolean
+  openPluginDetails(): boolean
+  findPluginUpdate(signal: AbortSignal): Promise<PluginUpdateTarget | undefined>
+  applyPluginUpdate(target: PluginUpdateTarget): boolean
   refreshCredentials(): void
   beginLogin(targetRef?: string): void
   cancelLogin(): void
@@ -148,6 +157,7 @@ export interface CommandCodeSettingsProps {
   setAccountModels(target: string, ids: string[]): Promise<boolean>
   editVisibleModels(ids: string[]): void
   clearVisibleModels(): void
+  hideAllVisibleModels(): void
   editContextWindowOverrides(next: Record<string, string>): void
   editModelNames(next: Record<string, string>): void
 }
@@ -569,9 +579,10 @@ function blockedHint(reason: CommandCodeUsageReport['blocked'], t: Translate<Set
 }
 
 /**
- * Checkbox multi-select dropdown over `Menu` + `Input` + `Tag` primitives.
+ * Checkbox multi-select dropdown over `Menu` (with its own `search` field)
+ * plus `Tag` primitives.
  */
-function ModelMultiSelect({ id, selected: committed, catalog, disabled, deferCommit = false, ownerOf, t, onSelect }: {
+function ModelMultiSelect({ id, selected: committed, catalog, disabled, deferCommit = false, ownerOf, t, onSelect, onEmpty }: {
   id: string
   selected: string[]
   catalog: CatalogModelOption[]
@@ -580,6 +591,13 @@ function ModelMultiSelect({ id, selected: committed, catalog, disabled, deferCom
   ownerOf?: (modelId: string) => string | undefined
   t: Translate<SettingsCommandCodeKey>
   onSelect(ids: string[]): void
+  /**
+   * Called instead of `onSelect` when the last selected model is deselected by
+   * a row, group or batch action. Only the visible-models card passes it: there
+   * an empty allowlist means "show all", so "nothing selected" has to be staged
+   * as its own state or the dropdown would re-check everything on the spot.
+   */
+  onEmpty?: () => void
 }) {
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
@@ -588,12 +606,23 @@ function ModelMultiSelect({ id, selected: committed, catalog, disabled, deferCom
   useEffect(() => {
     if (open) setQuery('')
   }, [open])
+  /**
+   * Land a selection and drop the search text with it: the query is a way to
+   * find a row, not a filter the user has to clear by hand before the next
+   * pick. An empty result means the deselected end of the card (`onEmpty`),
+   * never an empty allowlist — see `hideAllVisibleModels`.
+   */
+  const commit = (ids: string[]) => {
+    setQuery('')
+    if (ids.length === 0 && onEmpty !== undefined) onEmpty()
+    else onSelect(ids)
+  }
   const close = () => {
     setOpen(false)
     if (draft !== undefined) {
       setDraft(undefined)
       const changed = draft.length !== committed.length || draft.some((modelId) => !committed.includes(modelId))
-      if (changed) onSelect(draft)
+      if (changed) commit(draft)
     }
   }
   const tiers = useMemo(
@@ -604,10 +633,46 @@ function ModelMultiSelect({ id, selected: committed, catalog, disabled, deferCom
   )
   const options = buildModelSelectOptions(catalog, selected, query)
   const groups = groupModelSelectOptions(options, (modelId) => tierHeadingFor(modelId, tiers))
-  const items: MenuEntry[] = groups.flatMap((group) => [
-    ...(group.heading === undefined
-      ? []
-      : [{ type: 'label' as const, id: `cc-tier-${group.heading}`, text: group.heading }]),
+  const GROUP_ENTRY_PREFIX = '__cc-group:'
+  const BATCH_TOGGLE_ALL_ID = '__cc-batch:toggle-all'
+  const BATCH_INVERT_ID = '__cc-batch:invert'
+  const groupIdsByEntryId = new Map<string, string[]>()
+  const visibleOptionIds = options.map((option) => option.value)
+  const visibleState = groupSelectionState(selected, visibleOptionIds)
+  const selectedSet = new Set(selected)
+  const items: MenuEntry[] = groups.flatMap((group) => {
+    const groupIds = group.options.map((option) => option.value)
+    const groupHeader: MenuEntry[] = []
+    if (group.heading !== undefined) {
+      const entryId = `${GROUP_ENTRY_PREFIX}${group.heading}`
+      groupIdsByEntryId.set(entryId, groupIds)
+      const state = groupSelectionState(selected, groupIds)
+      const selectedInGroup = groupIds.reduce((sum, id) => sum + (selectedSet.has(id) ? 1 : 0), 0)
+      groupHeader.push({
+        id: entryId,
+        label: (
+          <span className="cc-groupToggleRow">
+            <span className="cc-groupToggleMain">
+              <input
+                type="checkbox"
+                className="cc-check"
+                checked={state === 'all'}
+                data-indeterminate={state === 'partial' ? 'true' : undefined}
+                readOnly
+                tabIndex={-1}
+              />
+              <span>{group.heading}</span>
+            </span>
+            <span className="cc-groupToggleMeta">
+              <span>{selectedInGroup}/{groupIds.length}</span>
+              <span>{state === 'all' ? t('modelGroupToggleNone') : t('modelGroupToggleAll')}</span>
+            </span>
+          </span>
+        ),
+      })
+    }
+    return [
+      ...groupHeader,
     ...group.options.map((option) => ({
       id: option.value,
       label: (
@@ -632,23 +697,55 @@ function ModelMultiSelect({ id, selected: committed, catalog, disabled, deferCom
         </span>
       ),
     })),
-  ])
+    ]
+  })
+  const footer: MenuEntry[] = options.length === 0
+    ? []
+    : [
+        {
+          id: BATCH_TOGGLE_ALL_ID,
+          label: (
+            <span className="cc-batchAction">
+              {visibleState === 'all'
+                ? t('modelDeselectAll', { count: visibleOptionIds.length })
+                : t('modelSelectAll', { count: visibleOptionIds.length })}
+            </span>
+          ),
+        },
+        {
+          id: BATCH_INVERT_ID,
+          label: (
+            <span className="cc-batchAction">
+              {t('modelInvertSelection', { count: visibleOptionIds.length })}
+            </span>
+          ),
+        },
+      ]
   return (
     <Menu
       open={open}
       onClose={close}
-      onSelect={(modelId) => {
-        const next = toggleModelSelection(selected, modelId)
+      search={{
+        label: t('modelSearchPlaceholder'),
+        clearLabel: t('modelSearchClear'),
+        value: query,
+        onChange: setQuery,
+        emptyMessage: t('modelSearchEmpty'),
+      }}
+      onSelect={(entryId) => {
+        const next = entryId === BATCH_TOGGLE_ALL_ID
+          ? toggleModelGroupSelection(selected, visibleOptionIds)
+          : entryId === BATCH_INVERT_ID
+            ? invertModelSelection(selected, visibleOptionIds)
+            : groupIdsByEntryId.has(entryId)
+              ? toggleModelGroupSelection(selected, groupIdsByEntryId.get(entryId)!)
+              : toggleModelSelection(selected, entryId)
         if (deferCommit) setDraft(next)
-        else onSelect(next)
+        else commit(next)
       }}
       selectedIds={selected}
       items={items}
-      footer={options.length === 0 ? [{
-        type: 'label' as const,
-        id: 'cc-model-search-empty',
-        text: t('modelSearchEmpty'),
-      }] : []}
+      footer={footer}
       portal
       anchor={
         <span className="cc-modelSelectAnchor">
@@ -664,19 +761,6 @@ function ModelMultiSelect({ id, selected: committed, catalog, disabled, deferCom
             </span>
             <IconChevronDownOutlineRegular size={12} className="cc-selectorChevron" />
           </button>
-          {open ? (
-            <Input
-              type="search"
-              className="cc-modelSearch"
-              icon={<IconSearchOutlineRegular size={14} />}
-              placeholder={t('modelSearchPlaceholder')}
-              aria-label={t('modelSearchPlaceholder')}
-              value={query}
-              disabled={disabled}
-              autoFocus
-              onChange={(event) => setQuery(event.target.value)}
-            />
-          ) : null}
         </span>
       }
     />
@@ -684,12 +768,13 @@ function ModelMultiSelect({ id, selected: committed, catalog, disabled, deferCom
 }
 
 /** Visible-model allowlist row. */
-function VisibleModelsRow({ t, state, disabled, onSelect, onClear }: {
+function VisibleModelsRow({ t, state, disabled, onSelect, onClear, onHideAll }: {
   t: Translate<SettingsCommandCodeKey>
   state: SettingsPageState
   disabled: boolean
   onSelect(ids: string[]): void
   onClear(): void
+  onHideAll(): void
 }) {
   const count = state.visibleModels.length
   const total = state.catalogModels.length
@@ -737,6 +822,7 @@ function VisibleModelsRow({ t, state, disabled, onSelect, onClear }: {
             disabled={disabled}
             t={pickT}
             onSelect={onSelect}
+            onEmpty={onHideAll}
           />
         </>
       }
@@ -814,9 +900,10 @@ export interface FoldProps {
 }
 
 /** 模型显示配置: the plan filter, the custom visible range and the custom display names. */
-function ModelsCard({ state, disabled, t, onEdit, onReset, onSelect, onClear, onNames, expanded, onToggle }: FormCardProps & FoldProps & {
+function ModelsCard({ state, disabled, t, onEdit, onReset, onSelect, onClear, onHideAll, onNames, expanded, onToggle }: FormCardProps & FoldProps & {
   onSelect(ids: string[]): void
   onClear(): void
+  onHideAll(): void
   onNames(next: Record<string, string>): void
 }) {
   return (
@@ -847,7 +934,7 @@ function ModelsCard({ state, disabled, t, onEdit, onReset, onSelect, onClear, on
           onReset={() => onReset('filterModelsByPlan')}
           t={t}
         />
-        <VisibleModelsRow t={t} state={state} disabled={disabled} onSelect={onSelect} onClear={onClear} />
+        <VisibleModelsRow t={t} state={state} disabled={disabled} onSelect={onSelect} onClear={onClear} onHideAll={onHideAll} />
       </div>
       <ModelNamesCard state={state} disabled={disabled} t={t} onNames={onNames} />
     </FoldableGroup>
@@ -2237,22 +2324,57 @@ function useSavedFlash(tick: number): boolean {
   return visible
 }
 
-function usePluginUpdate(): string | undefined {
-  const [available, setAvailable] = useState<string | undefined>(undefined)
+type PluginUpdateOffer = { kind: 'native'; target: PluginUpdateTarget } | { kind: 'release'; version: string }
+
+function usePluginUpdateOffer(
+  native: boolean, allowed: boolean, update: PluginUpdateState, findPluginUpdate: CommandCodeSettingsProps['findPluginUpdate'],
+): PluginUpdateOffer | undefined {
+  const [offer, setOffer] = useState<PluginUpdateOffer>()
+  const running = update.phase === 'running'
   useEffect(() => {
-    let cancelled = false
-    void checkForUpdate({
-      currentVersion: PLUGIN_VERSION,
-      now: Date.now(),
-      store: localStorageUpdateStore(),
-    }).then((version) => {
-      if (!cancelled) setAvailable(version)
-    }, () => {})
-    return () => {
-      cancelled = true
+    setOffer(undefined)
+    if (running || (native && !allowed)) return
+    const request = new AbortController()
+    const lookup = async (): Promise<PluginUpdateOffer | undefined> => {
+      if (native) {
+        const target = await findPluginUpdate(request.signal)
+        return target === undefined ? undefined : { kind: 'native', target }
+      }
+      const version = await checkForUpdate({ currentVersion: PLUGIN_VERSION, now: Date.now(), store: localStorageUpdateStore() })
+      return version === undefined ? undefined : { kind: 'release', version }
     }
-  }, [])
-  return available
+    void lookup().then((next) => {
+      if (!request.signal.aborted) setOffer(next)
+    }, () => {})
+    return () => request.abort()
+  }, [native, allowed, running, findPluginUpdate])
+  if (running || (native && !allowed)) return undefined
+  return offer?.kind === (native ? 'native' : 'release') ? offer : undefined
+}
+
+const PLUGIN_UPDATE_STEPS = {
+  checking: 'pluginUpdateChecking', removing: 'pluginUpdateRemoving',
+  installing: 'pluginUpdateInstalling', restoring: 'pluginUpdateRestoring',
+} as const
+
+const PLUGIN_UPDATE_OUTCOMES = {
+  applied: 'pluginUpdateApplied', 'restart-required': 'pluginUpdateRestart', overridden: 'pluginUpdateOverridden', restored: 'pluginUpdateRestored',
+  'restore-failed': 'pluginUpdateRestoreFailed', failed: 'pluginUpdateFailed', unknown: 'pluginUpdateUnknown',
+} as const
+
+function PluginUpdateNotice({ update, t }: { update: PluginUpdateState; t: Translate<SettingsCommandCodeKey> }) {
+  if (update.phase === 'idle') return null
+  if (update.phase === 'running') {
+    return <Notice>{t(PLUGIN_UPDATE_STEPS[update.step], { version: update.target.version })}</Notice>
+  }
+  const tone = update.outcome === 'applied' ? 'success' : update.outcome === 'restore-failed' || update.outcome === 'failed' ? 'error' : 'warn'
+  const { from, version } = update.target
+  return <Notice tone={tone}>{t(PLUGIN_UPDATE_OUTCOMES[update.outcome], { from, version })}</Notice>
+}
+
+function updateRegistryLabel(registry: string | null, t: Translate<SettingsCommandCodeKey>): string {
+  if (registry === null) return t('pluginUpdateDefaultRegistry')
+  try { return new URL(registry).host } catch { return t('pluginUpdateDefaultRegistry') }
 }
 
 function useGroupFold(): [FoldState, (next: FoldState) => void] {
@@ -2352,9 +2474,33 @@ export function CommandCodeSettingsPage(props: CommandCodeSettingsProps) {
   const state = props.useCommandCodeSettings((snapshot) => snapshot)
   const usage = props.useCommandCodeUsage((snapshot) => snapshot)
   const login = props.useCommandCodeLogin((snapshot) => snapshot)
-  const disabled = !state.writable
   const savedVisible = useSavedFlash(state.savedCount)
-  const updateVersion = usePluginUpdate()
+  const canOpenPlugin = props.useCommandCodePluginNavigation(available => available)
+  const update = props.useCommandCodePluginUpdate(current => current)
+  const disabled = !state.writable || update.phase === 'running'
+  const updateAllowed = props.useRemoteAccess?.('pluginManager/updateBundle') ?? true
+  const offer = usePluginUpdateOffer(canOpenPlugin, updateAllowed, update, props.findPluginUpdate)
+  const [updateConfirmation, setUpdateConfirmation] = useState<PluginUpdateTarget>()
+  const [pluginNavigationFailed, setPluginNavigationFailed] = useState(false)
+  const [updateStartFailed, setUpdateStartFailed] = useState(false)
+  const [enrollment] = useState(props.createEnrollment)
+  const enrollmentPhase = useSyncExternalStore(enrollment.store.subscribe, enrollment.store.getSnapshot).active?.phase
+  const accountBusy = state.accountBusy || login.phase === 'starting' || login.phase === 'waiting'
+    || enrollmentPhase === 'creating' || enrollmentPhase === 'waiting' || enrollmentPhase === 'writing'
+    || enrollmentPhase === 'naming' || enrollmentPhase === 'cancelling'
+  const saveBeforeUpdate = state.dirty || state.saving
+  const updateBlocked = saveBeforeUpdate || accountBusy
+  const confirmUpdate = () => {
+    if (updateConfirmation === undefined || !updateAllowed || updateBlocked) return
+    const started = props.applyPluginUpdate(updateConfirmation)
+    setUpdateStartFailed(!started)
+    setUpdateConfirmation(undefined)
+  }
+  const openPluginDetails = () => {
+    const opened = props.openPluginDetails()
+    setPluginNavigationFailed(!opened)
+    if (opened) props.close?.()
+  }
   const {
     renameAccount, removeAccount, retryCredentialCleanup, setAccountKey, clearAccountKey,
     setActiveAccount, setAccountModels, beginLogin, cancelLogin, refreshCredentials,
@@ -2393,21 +2539,46 @@ export function CommandCodeSettingsPage(props: CommandCodeSettingsProps) {
       <div className="cc-header">
         <div className="cc-titleRow">
           <h2 className="cc-title">{t('title')}</h2>
-          {updateVersion !== undefined ? (
-            <a
-              className="cc-versionLink"
-              href={PLUGIN_RELEASES_URL}
-              target="_blank"
-              rel="noreferrer"
-              title={t('updateHint')}
-            >
-              <Tag tone="warning">v{updateVersion} {t('updateAvailable')}</Tag>
-            </a>
-          ) : (
+          <div className="cc-pluginActions">
             <Tag tone="neutral">v{PLUGIN_VERSION}</Tag>
-          )}
+            {canOpenPlugin ? (
+              <Button variant="ghost" size="sm" className="cc-press" onClick={openPluginDetails}>{t('pluginDetails')}</Button>
+            ) : null}
+            {offer?.kind === 'native' ? (
+              <Button variant="outline" size="sm" className="cc-press" disabled={updateBlocked} onClick={() => setUpdateConfirmation(offer.target)}>
+                {t('pluginUpdateTo', { version: offer.target.version })}
+              </Button>
+            ) : offer?.kind === 'release' ? (
+              <a className="cc-versionLink" href={PLUGIN_RELEASES_URL} target="_blank" rel="noreferrer">
+                <Tag tone="warning">{t('pluginReleaseNotes', { version: offer.version })}</Tag>
+              </a>
+            ) : null}
+          </div>
         </div>
       </div>
+      {offer?.kind === 'native' && updateBlocked ? (
+        <Notice>{t(saveBeforeUpdate ? 'pluginSaveBeforeUpdate' : 'pluginAccountBusyBeforeUpdate')}</Notice>
+      ) : null}
+      <PluginUpdateNotice update={update} t={t} />
+      {updateStartFailed ? <Notice tone="error" role="alert">{t('pluginUpdateStartFailed')}</Notice> : null}
+      {pluginNavigationFailed ? <Notice tone="error" role="alert">{t('pluginNavigationFailed')}</Notice> : null}
+      {updateConfirmation === undefined ? null : (
+        <Modal
+          open
+          title={t('pluginUpdateTitle', { from: updateConfirmation.from, version: updateConfirmation.version })}
+          description={t('pluginUpdateDescription', { registry: updateRegistryLabel(updateConfirmation.registry, t) })}
+          onClose={() => setUpdateConfirmation(undefined)}
+          closeLabel={t('cancel')}
+          footer={(
+            <div className="cc-modalActions">
+              <Button variant="outline" size="md" onClick={() => setUpdateConfirmation(undefined)}>{t('cancel')}</Button>
+              <Button variant="primary" size="md" disabled={updateBlocked || !updateAllowed || update.phase === 'running'} onClick={confirmUpdate}>
+                {t('pluginUpdateConfirm')}
+              </Button>
+            </div>
+          )}
+        />
+      )}
       {!state.writable ? <Notice icon="lock"><p>{t('readOnly')}</p></Notice> : null}
       <AccountsCard
         t={t}
@@ -2421,7 +2592,7 @@ export function CommandCodeSettingsPage(props: CommandCodeSettingsProps) {
         openAnalytics={props.openAnalytics === undefined ? undefined : () => {
           if (props.openAnalytics?.()) props.close?.()
         }}
-        createEnrollment={props.createEnrollment}
+        createEnrollment={() => enrollment}
         {...foldProps('accounts')}
       />
       <ModelsCard
@@ -2429,6 +2600,7 @@ export function CommandCodeSettingsPage(props: CommandCodeSettingsProps) {
         {...foldProps('models')}
         onSelect={props.editVisibleModels}
         onClear={props.clearVisibleModels}
+        onHideAll={props.hideAllVisibleModels}
         onNames={props.editModelNames}
       />
       <ContextSettingsCard

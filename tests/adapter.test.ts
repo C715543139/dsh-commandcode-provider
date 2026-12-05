@@ -10,7 +10,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { brotliCompressSync } from 'node:zlib'
 
 import { requestImageTarget } from '../src/image-request.ts'
@@ -2672,7 +2672,7 @@ test('listModels() annotates catalog models with plan, deal, Image, context', as
       { id: 'claude-sonnet-5', name: 'Claude Sonnet 5', context_length: 1_000_000 },
       { id: 'deepseek/deepseek-v4-pro', name: 'DeepSeek V4 Pro', context_length: 1_000_000 },
       { id: 'deepseek/deepseek-v4-flash', name: 'DeepSeek V4 Flash', context_length: 1_000_000 },
-      { id: 'thinkingmachines/inkling-2-small:free', name: 'Inkling 2 Small', context_length: 1_048_576 },
+      { id: 'recursive/flint-v1.1:free', name: 'Flint 1.1', context_length: 262_144 },
     ],
   }
   const adapter = makeAdapter({ fetchImpl: fetchReturning(200, JSON.stringify(catalog)) })
@@ -2690,17 +2690,16 @@ test('listModels() annotates catalog models with plan, deal, Image, context', as
   assert.deepEqual(v4Flash.inputModalities, ['text'])
   assert.ok(v4Flash.description !== undefined)
   assert.match(v4Flash.description, /^Go · (?:Peak|Half) · 1M$/)
-  // The free Inkling 2 Small launch row is Go-tier, image-capable and 1M: the
-  // FREE deal leads the picker and the Image marker rides along. (Crouton Alpha
-  // held this case until its 2026-11-13 retirement, and `reflection/beam:free`
-  // before that.)
-  assert.equal(byId.get('thinkingmachines/inkling-2-small:free')!.description, 'Go · FREE · Image · 1M')
+  // The free Flint row is Go-tier and 262K: the FREE deal leads the picker.
+  // (Inkling 2 Small held this case until its 2026-11-25 retirement; the
+  // text-only row carries no Image marker.)
+  assert.equal(byId.get('recursive/flint-v1.1:free')!.description, 'Go · FREE · 262K')
   // Picker order: free models, then Go, then Pro, alphabetically within a tier
   // (the fixture's input order is deliberately shuffled).
   assert.deepEqual(
     models.map((m) => m.id),
     [
-      'thinkingmachines/inkling-2-small:free',
+      'recursive/flint-v1.1:free',
       'deepseek/deepseek-v4-flash',
       'deepseek/deepseek-v4-pro',
       'claude-sonnet-5',
@@ -2714,7 +2713,7 @@ test('listModels() advertises active deal badges and leaves paid models unbadged
     const catalog = {
       object: 'list',
       data: [
-        { id: 'thinkingmachines/inkling-2-small:free', name: 'Inkling 2 Small', context_length: 1_048_576 },
+        { id: 'recursive/flint-v1.1:free', name: 'Flint 1.1', context_length: 262_144 },
         { id: 'MiniMaxAI/MiniMax-M3', name: 'MiniMax M3', context_length: 1_000_000 },
         { id: 'deepseek/deepseek-v4-pro', name: 'DeepSeek V4 Pro', context_length: 1_000_000 },
       ],
@@ -2734,7 +2733,7 @@ test('listModels() advertises active deal badges and leaves paid models unbadged
     const badgeOf = (id: string): unknown => (byId.get(id) as { badge?: unknown }).badge
     // A free promo: the selector renders a `success`-toned FREE Tag and the host
     // resolves the localized text through its own locale service.
-    assert.deepEqual(badgeOf('thinkingmachines/inkling-2-small:free'), {
+    assert.deepEqual(badgeOf('recursive/flint-v1.1:free'), {
       text: { en: 'FREE', zh: '免费' },
       tone: 'success',
     })
@@ -3474,7 +3473,7 @@ test('modelVisibleInPlan() fails open on every uncertainty', async () => {
 test('compareByPlan() sorts free models first, then plan tier, then name', () => {
   // Free models (KNOWN_DEALS free: true) lead the list regardless of tier.
   assert.ok(compareByPlan(
-    { id: 'thinkingmachines/inkling-2-small:free', name: 'Inkling 2 Small (CC)' },
+    { id: 'recursive/flint-v1.1:free', name: 'Flint 1.1 (CC)' },
     { id: 'claude-opus-5', name: 'Claude Opus 5 (CC)' },
   ) < 0)
   // A paid Go model sorts before a higher tier, but after every free model.
@@ -3483,17 +3482,15 @@ test('compareByPlan() sorts free models first, then plan tier, then name', () =>
     { id: 'claude-sonnet-5', name: 'Claude Sonnet 5 (CC)' },
   ) < 0)
   assert.ok(compareByPlan(
-    { id: 'thinkingmachines/inkling-2-small:free', name: 'Inkling 2 Small (CC)' },
+    { id: 'recursive/flint-v1.1:free', name: 'Flint 1.1 (CC)' },
     { id: 'zai-org/GLM-5.2', name: 'GLM-5.2 (CC)' },
   ) < 0)
-  // Both are Go-tier free models, so the tie falls through to the name: Glyph
-  // Cluster leads Inkling 2 Small. (Crouton Alpha covered this tie until its
-  // 2026-11-13 retirement took it out of `KNOWN_DEALS`; `reflection/beam:free`
-  // before that on 2026-11-10, and the 2026-10-20 catalog sync had already
-  // dropped the `stealth/cat-jam:free` deal.)
+  // Both are Go-tier free models, so the tie falls through to the name: Flint
+  // leads Glyph Cluster. (Inkling 2 Small covered this tie until its 2026-11-25
+  // retirement took it out of `KNOWN_DEALS`; Crouton Alpha and Beam left earlier.)
   assert.ok(compareByPlan(
+    { id: 'recursive/flint-v1.1:free', name: 'Flint 1.1 (CC)' },
     { id: 'stealth/glyph-cluster:free', name: 'Glyph Cluster (CC)' },
-    { id: 'thinkingmachines/inkling-2-small:free', name: 'Inkling 2 Small (CC)' },
   ) < 0)
   assert.ok(compareByPlan(
     { id: 'deepseek/deepseek-v4-pro', name: 'DeepSeek V4 Pro (CC)' },
@@ -4323,6 +4320,119 @@ test('the catalog supported_endpoints decides the route, and a missing list fall
   assert.ok((await routeOf('claude-anything-new')).includes('/provider/v1/messages'))
 })
 
+test('dual-endpoint models prefer /messages for prompt caching and honour explicit openai override (issues #139, #142)', async () => {
+  // Models that advertise both `/chat/completions` and `/messages` (such as
+  // `deepseek/deepseek-v4.1-flash`) must prefer `/provider/v1/messages` under
+  // default `auto` routing: `/provider/v1/chat/completions` reports 0% prompt
+  // cache hits (~14x cost regression, issue #142) while `/messages` caches
+  // immediately. Explicit `protocol: 'openai'` is honoured for dual-endpoint
+  // models, while Messages-only models (Claude) still stay on `/messages`.
+  const calls: string[] = []
+  let forcedProtocol: 'auto' | 'openai' | 'messages' | 'cli' | undefined
+  const fetchImpl = (async (input: RequestInfo | URL) => {
+    const url = String(input)
+    calls.push(url)
+    if (url.endsWith('/provider/v1/models')) {
+      return new Response(JSON.stringify({ object: 'list', data: [
+        { id: 'deepseek/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash', context_length: 1_000_000, max_output_tokens: 131_072, supported_endpoints: ['/chat/completions', '/responses', '/messages'] },
+        { id: 'z-ai/glm-5.3-flash', name: 'GLM-5.3 Flash', context_length: 1_000_000, supported_endpoints: ['/chat/completions', '/messages'] },
+        { id: 'claude-opus-4-8', name: 'Claude Opus 4.8', context_length: 1_000_000, supported_endpoints: ['/messages'] },
+      ] }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    if (url.includes('/provider/v1/messages')) return messagesStream('hi')
+    return new Response('data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n', {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    })
+  }) as unknown as typeof fetch
+
+  const adapter = new CommandCodeAdapter({
+    options: () => ({
+      apiBase: 'https://api.commandcode.ai',
+      workingDir: '/tmp/project',
+      modelsCachePath: '/tmp/cc-models-cache.json',
+      requestTimeoutMs: DEFAULT_REQUEST_TIMEOUT_MS,
+      streamIdleTimeoutMs: DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+      ...(forcedProtocol === undefined ? {} : { protocol: forcedProtocol }),
+    }),
+    resolveApiKey: async () => 'k',
+    fetchImpl,
+  })
+  await adapter.listModels('commandcode', { unfiltered: true })
+
+  const routeOf = async (model: string) => {
+    const before = calls.length
+    await collect(adapter.stream({ provider: 'commandcode', model, messages: [userMessage('hi')] }))
+    return calls[before]!
+  }
+  assert.ok((await routeOf('deepseek/deepseek-v4.1-flash')).includes('/provider/v1/messages'),
+    'a dual-endpoint model must prefer /messages by default so prompt caching works (#142)')
+  assert.ok((await routeOf('z-ai/glm-5.3-flash')).includes('/provider/v1/messages'),
+    'a dual-endpoint model advertising /messages routes there under auto')
+  assert.ok((await routeOf('claude-opus-4-8')).includes('/provider/v1/messages'),
+    'a Messages-only model keeps its Messages route')
+
+  forcedProtocol = 'openai'
+  assert.ok((await routeOf('deepseek/deepseek-v4.1-flash')).includes('/provider/v1/chat/completions'),
+    'an explicit openai override is honoured for dual-endpoint models')
+  assert.ok((await routeOf('claude-opus-4-8')).includes('/provider/v1/messages'),
+    'a Messages-only model ignores forced openai because Chat Completions refuses it')
+})
+
+test('leaked DSML tool-call markup in plain text fails with retryable EMPTY_RESPONSE when tools are present (issue #139)', async () => {
+  const leaked = [
+    '</｜DSML｜ calls>',
+    '<｜DSML｜ invoke name="run_code">',
+    '<｜DSML｜ parameter name="code" string="true">inspect(1)</｜DSML｜ parameter>',
+    '</｜DSML｜ invoke>',
+    '</｜DSML｜ calls>',
+  ].join('\n')
+  const quoted = 'Example of a leak:\n```\n<｜DSML｜ invoke name="run_code">\n```\nAnd inline `<|DSML|calls>`.'
+  let responseText = leaked
+  const fetchImpl = (async () => messagesStream(responseText)) as unknown as typeof fetch
+  const adapter = new CommandCodeAdapter({
+    options: MESSAGES_OPTIONS(),
+    resolveApiKey: async () => 'k',
+    fetchImpl,
+  })
+  const sampleTools = [{ name: 'run_code', description: 'Run code', parameters: { type: 'object', properties: {} } }]
+
+  await assert.rejects(
+    () => collect(adapter.stream({ provider: 'commandcode', model: 'claude-sonnet-4-6', messages: [userMessage('hi')], tools: sampleTools })),
+    (err: unknown) => err instanceof LlmError && err.code === 'EMPTY_RESPONSE' && err.message.includes('DSML'),
+    'raw DSML markup on a tool-bearing turn with no tool_use must fail with retryable EMPTY_RESPONSE',
+  )
+
+  // Without tools declared, DSML text is not treated as a failed tool call.
+  const noTools = await collect(adapter.stream({ provider: 'commandcode', model: 'claude-sonnet-4-6', messages: [userMessage('hi')] }))
+  assert.ok(noTools.some((chunk) => chunk.type === 'finish'))
+
+  // Quoting DSML inside Markdown code blocks or inline code must not false-positive.
+  responseText = quoted
+  const quotedRun = await collect(adapter.stream({ provider: 'commandcode', model: 'claude-sonnet-4-6', messages: [userMessage('hi')], tools: sampleTools }))
+  assert.ok(quotedRun.some((chunk) => chunk.type === 'finish'))
+
+  // If the turn also emitted a real structured tool_use block, do not reject.
+  const withToolUseFetch = (async () => new Response([
+    'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":10}}}\n\n',
+    'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+    'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"<｜DSML｜ invoke name=\"x\">"}}\n\n',
+    'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+    'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"run_code","input":{}}}\n\n',
+    'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}\n\n',
+    'event: content_block_stop\ndata: {"type":"content_block_stop","index":1}\n\n',
+    'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":12}}\n\n',
+    'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+  ].join(''), { status: 200, headers: { 'content-type': 'text/event-stream' } })) as unknown as typeof fetch
+  const adapterWithTool = new CommandCodeAdapter({
+    options: MESSAGES_OPTIONS(),
+    resolveApiKey: async () => 'k',
+    fetchImpl: withToolUseFetch,
+  })
+  const realToolRun = await collect(adapterWithTool.stream({ provider: 'commandcode', model: 'claude-sonnet-4-6', messages: [userMessage('hi')], tools: sampleTools }))
+  assert.ok(realToolRun.some((chunk) => chunk.type === 'finish'))
+})
+
 // ---------------------------------------------------------------------------
 // Anthropic Messages transport (`/provider/v1/messages`)
 // Every expectation below was measured against the live endpoint on 2026-09-29.
@@ -4846,6 +4956,144 @@ test('Messages 标题调用不发送模型未声明的关闭思考值', async ()
     assert.deepEqual(sent()[0]!.thinking, { type: 'adaptive' })
     assert.deepEqual(sent()[0]!.output_config, reasoningEffort === undefined ? undefined : { effort: reasoningEffort })
   }
+})
+
+/**
+ * 目录把声明了 `off` 的 DeepSeek V4 模型标成支持 `/messages` 时的适配器。
+ *
+ * 传输由目录的 `supported_endpoints` 决定，而目录是懒加载的：首个请求之前必须
+ * 先 `listModels()`，否则 `routesToMessages()` 只能回落到 Claude-only 名单，
+ * 用例会静默变成 chat/completions 的对照实验。缓存文件按进程隔离，避免并行
+ * 用例写入的共享目录抢先。
+ */
+function deepseekMessagesAdapter(
+  titleEffort?: 'off' | 'low' | 'inherit',
+  respond: (path: string, body: Record<string, unknown>) => Response = () => messagesStream('会话标题'),
+): {
+  adapter: CommandCodeAdapter
+  sent: () => Record<string, unknown>[]
+  paths: () => string[]
+} {
+  const sent: Record<string, unknown>[] = []
+  const paths: string[] = []
+  const adapter = makeAdapter({
+    options: MESSAGES_OPTIONS({
+      modelsCachePath: `/tmp/cc-models-cache-${process.pid}-deepseek-messages-${titleEffort ?? 'default'}.json`,
+      ...(titleEffort === undefined ? {} : { titleEffort }),
+    }),
+    fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/provider/v1/models')) {
+        return new Response(JSON.stringify({ object: 'list', data: [
+          { id: 'deepseek/deepseek-v4.1-flash', name: 'DeepSeek', context_length: 1_000_000, supported_endpoints: ['/messages'] },
+        ] }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      const path = new URL(url).pathname
+      // 账单、配额等旁路端点与断言无关。
+      if (path !== '/alpha/generate' && !path.startsWith('/provider/v1/')) {
+        return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      paths.push(path)
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+      sent.push(body)
+      return respond(path, body)
+    }) as unknown as typeof fetch,
+  })
+  return { adapter, sent: () => sent, paths: () => paths }
+}
+
+test('Messages 回退到 CLI 后按每次实发请求记录思考档位', async (t) => {
+  const traceDir = mkdtempSync(join(tmpdir(), 'dsh-effort-trace-'))
+  const tracePath = join(traceDir, 'trace.jsonl')
+  const previousTrace = process.env.DSH_COMMANDCODE_TRACE
+  process.env.DSH_COMMANDCODE_TRACE = tracePath
+  t.after(() => {
+    if (previousTrace === undefined) delete process.env.DSH_COMMANDCODE_TRACE
+    else process.env.DSH_COMMANDCODE_TRACE = previousTrace
+    rmSync(traceDir, { recursive: true, force: true })
+  })
+
+  const { adapter, sent } = deepseekMessagesAdapter(undefined, (path) => path === '/provider/v1/messages'
+    ? Response.json({ error: { type: 'permission_error' } }, { status: 403 })
+    : okStream('cli'))
+  await adapter.listModels('commandcode')
+  await collect(adapter.stream({
+    provider: 'commandcode', model: 'deepseek/deepseek-v4.1-flash', purpose: 'session-title',
+    messages: [userMessage('生成会话标题')],
+  }))
+
+  assert.equal(sent()[0]!.output_config, undefined)
+  assert.equal((sent()[1]!.params as Record<string, unknown>).reasoning_effort, 'off')
+  const responses = readFileSync(tracePath, 'utf8').trim().split('\n')
+    .map(line => JSON.parse(line) as { event: string; protocol?: string; reasoningEffort?: string })
+    .filter(record => record.event === 'response')
+  assert.deepEqual(responses.map(({ protocol, reasoningEffort }) => [protocol, reasoningEffort]), [
+    ['messages', undefined], ['cli', 'off'],
+  ])
+})
+
+test('Messages 网关拒绝 off 时标题、压缩和手选关闭都能完成', async () => {
+  // 真实故障（2026-11-25）：目录把 deepseek/deepseek-v4.1-flash 标成支持
+  // `/messages`，该模型的快照又声明了 `off`，于是标题调用（purpose 强制 off）
+  // 把 `output_config.effort:"off"` 发到本端点，被上游以 HTTP 400
+  // `invalid_request_error` 拒绝。本端点的取值集合里既没有 `off` 也没有 `none`。
+  const { adapter, sent, paths } = deepseekMessagesAdapter(undefined, (_path, body) => {
+    const config = body.output_config as { effort?: string } | undefined
+    return config?.effort === 'off'
+      ? Response.json({ error: { type: 'invalid_request_error', message: 'Invalid output_config.effort' } }, { status: 400 })
+      : messagesStream('完成')
+  })
+  await adapter.listModels('commandcode')
+  // 标题调用：off 由 purpose 强制产生。
+  await collect(adapter.stream({
+    provider: 'commandcode', model: 'deepseek/deepseek-v4.1-flash', purpose: 'session-title', maxTokens: 4096,
+    messages: [userMessage('生成会话标题')],
+  }))
+  assert.deepEqual(paths(), ['/provider/v1/messages'])
+  assert.equal(sent()[0]!.output_config, undefined, '`off` 不得作为 output_config.effort 发出')
+  assert.deepEqual(sent()[0]!.thinking, { type: 'adaptive' }, 'thinking 开关与 effort 取值是两个决定')
+  // 普通调用：调用者手选「关闭」走同一条规则，否则聊天同样会 400。
+  await collect(adapter.stream({
+    provider: 'commandcode', model: 'deepseek/deepseek-v4.1-flash', reasoningEffort: ReasoningEffortId('off'),
+    messages: [userMessage('hi')],
+  }))
+  assert.equal(sent()[1]!.output_config, undefined)
+  await collect(adapter.stream({
+    provider: 'commandcode', model: 'deepseek/deepseek-v4.1-flash', purpose: 'compaction',
+    reasoningEffort: ReasoningEffortId('off'), messages: [userMessage('压缩上下文')],
+  }))
+  assert.equal(sent()[2]!.output_config, undefined)
+  // 合法档位照旧发出，证明丢弃只针对该值而不是整条链路。
+  await collect(adapter.stream({
+    provider: 'commandcode', model: 'deepseek/deepseek-v4.1-flash', reasoningEffort: ReasoningEffortId('high'),
+    messages: [userMessage('hi')],
+  }))
+  assert.deepEqual(sent()[3]!.output_config, { effort: 'high' })
+})
+
+test('titleEffort 决定标题调用的意图，取值仍受传输约束', async () => {
+  const titleCall = async (
+    titleEffort: 'off' | 'low' | 'inherit' | undefined,
+    extra: { reasoningEffort?: ReasoningEffortId } = {},
+  ) => {
+    const { adapter, sent } = deepseekMessagesAdapter(titleEffort)
+    await adapter.listModels('commandcode')
+    await collect(adapter.stream({
+      provider: 'commandcode', model: 'deepseek/deepseek-v4.1-flash', purpose: 'session-title', maxTokens: 4096,
+      ...extra, messages: [userMessage('生成会话标题')],
+    }))
+    return sent()[0]!
+  }
+  // 默认（off）：意图 off，Messages 通道丢弃该值。
+  assert.equal((await titleCall(undefined)).output_config, undefined)
+  // low：三条传输都接受，标题因此拿到一个合法档位。
+  assert.deepEqual((await titleCall('low')).output_config, { effort: 'low' })
+  // inherit：跟随调用方；调用方没给档位就不发。
+  assert.equal((await titleCall('inherit')).output_config, undefined)
+  assert.deepEqual(
+    (await titleCall('inherit', { reasoningEffort: ReasoningEffortId('high') })).output_config,
+    { effort: 'high' },
+  )
 })
 
 test('Messages drops an explicit temperature, which adaptive thinking constrains to 1', async () => {
@@ -6676,13 +6924,30 @@ test('known efforts snapshot covers the models the catalog advertises', () => {
   assert.deepEqual(KNOWN_EFFORTS['tencent/hy4'], ['low', 'medium', 'high'])
   assert.deepEqual(KNOWN_EFFORTS['gpt-6.2-astra'], ['low', 'medium', 'high', 'xhigh', 'max'])
   assert.deepEqual(KNOWN_EFFORTS['gpt-6.2-sol'], ['low', 'medium', 'high', 'xhigh', 'max'])
+  // 2026-11-25: Gemini 4 Neon has four levels; Inkling 2 Mini has five
+  // including `off`, and both are named in the 1.93.3 artifact registry.
+  assert.deepEqual(KNOWN_EFFORTS['google/gemini-4-neon'], ['low', 'medium', 'high', 'xhigh'])
+  assert.deepEqual(KNOWN_EFFORTS['thinkingmachines/inkling-2-mini'], ['off', 'low', 'medium', 'high', 'max'])
   // 2026-11-17: Flint thinks automatically with no selectable levels — the
   // catalog's `efforts: null` and the 1.89.2 registry row both agree.
   assert.ok(!KNOWN_EFFORTS['recursive/flint-v1.0:free'])
   assert.deepEqual(KNOWN_EFFORTS['MiniMaxAI/MiniMax-M3'], ['low', 'medium', 'high'])
   assert.ok(!KNOWN_EFFORTS['inclusionai/ling-3.0-flash-sante:free'])
   assert.deepEqual(KNOWN_EFFORTS['moonshotai/Kimi-K3'], ['low', 'high', 'max'])
-  assert.deepEqual(KNOWN_EFFORTS['stepfun/Step-5-Preview'], ['low', 'medium', 'high'])
+  assert.equal(KNOWN_EFFORTS['stepfun/Step-5-Preview'], undefined)
+  // 2026-12-03 (command-code@1.94.0): Ergo 1.0 and the paid Step 5 both take the
+  // full five-level set, while GLM-5.4 stops at low/high/max.
+  assert.deepEqual(KNOWN_EFFORTS['amazon/ergo-1.0'], ['low', 'medium', 'high', 'xhigh', 'max'])
+  assert.deepEqual(KNOWN_EFFORTS['stepfun/Step-5'], ['low', 'medium', 'high', 'xhigh', 'max'])
+  assert.deepEqual(KNOWN_EFFORTS['zai-org/GLM-5.4'], ['low', 'high', 'max'])
+  // 2026-12-04 (catalog-only sync): MiniMax M4 and Beam 1.0 Contributor take
+  // all five levels, Inkling 2 Small takes four (no `xhigh`), SubQ Savant 1.4
+  // takes low/high/max, and Flint 1.1 reasons automatically without levels.
+  assert.deepEqual(KNOWN_EFFORTS['minimax/minimax-m4'], ['low', 'medium', 'high', 'xhigh', 'max'])
+  assert.deepEqual(KNOWN_EFFORTS['reflection/beam-contributor:free'], ['low', 'medium', 'high', 'xhigh', 'max'])
+  assert.deepEqual(KNOWN_EFFORTS['thinkingmachines/inkling-2-small'], ['low', 'medium', 'high', 'max'])
+  assert.deepEqual(KNOWN_EFFORTS['subquadratic/subq-savant-1.4'], ['low', 'high', 'max'])
+  assert.equal(KNOWN_EFFORTS['recursive/flint-v1.1:free'], undefined)
   assert.deepEqual(KNOWN_EFFORTS['xai/grok-4.7'], ['low', 'medium', 'high', 'xhigh'])
   assert.ok(!KNOWN_EFFORTS['xiaomi/mimo-v2.6-flash'])
   assert.ok(!KNOWN_EFFORTS['xiaomi/mimo-v2.6-pro'])
@@ -6784,18 +7049,17 @@ test('known thinking snapshot covers reasoning models without effort levels', ()
   assert.equal(KNOWN_EFFORTS['inclusionai/ling-3.1-flash-1019:free'], undefined)
   assert.equal(KNOWN_THINKING_MODELS.has('inclusionai/ling-3.1-flash-1019'), false)
   assert.equal(KNOWN_THINKING_MODELS.has('inclusionai/ling-3.1-flash-1019:free'), false)
-  // 2026-11-13 (catalog-only sync): the free Inkling 2 Small launch row serves
-  // four levels (`?view=client` `reasoningEfforts`), so it is a
-  // selectable-effort row, not an automatic-reasoning one — unlike its paid
-  // `thinkingmachines/inkling` / `inkling-small` siblings, which serve none.
-  assert.deepEqual(KNOWN_EFFORTS['thinkingmachines/inkling-2-small:free'], ['low', 'medium', 'high', 'max'])
+  // 2026-11-25: the free Inkling 2 Small row retired with the rest of the
+  // picker-facing tables, but its `zdr:false` verdict is still served.
+  assert.equal(KNOWN_EFFORTS['thinkingmachines/inkling-2-small:free'], undefined)
   assert.equal(KNOWN_THINKING_MODELS.has('thinkingmachines/inkling-2-small:free'), false)
   assert.equal(KNOWN_EFFORTS['thinkingmachines/inkling'], undefined)
   assert.equal(KNOWN_EFFORTS['thinkingmachines/inkling-small'], undefined)
-  // 2026-11-17 (1.89.2 sync): Flint is the automatic-reasoning mirror of the
-  // selectable-effort free rows above — `reasoning: true` with no efforts.
-  assert.equal(KNOWN_THINKING_MODELS.has('recursive/flint-v1.0:free'), true)
-  assert.equal(KNOWN_EFFORTS['recursive/flint-v1.0:free'], undefined)
+  // 2026-12-04 (catalog-only sync): Flint 1.1 replaces the retired v1.0 as
+  // the automatic-reasoning free row (`reasoning: true` with no efforts).
+  assert.equal(KNOWN_THINKING_MODELS.has('recursive/flint-v1.0:free'), false)
+  assert.equal(KNOWN_THINKING_MODELS.has('recursive/flint-v1.1:free'), true)
+  assert.equal(KNOWN_EFFORTS['recursive/flint-v1.1:free'], undefined)
   // Crouton Alpha's five-level set left with its 2026-11-13 retirement.
   assert.equal(KNOWN_EFFORTS['stealth/crouton-alpha'], undefined)
   assert.ok(!KNOWN_THINKING_MODELS.has('meta/muse-spark-1.3'))
@@ -6880,10 +7144,12 @@ test('known image models snapshot has stable anchor entries', () => {
   // marker; its Crouton Alpha neighbour is the first stealth row that does.
   assert.ok(!KNOWN_IMAGE_MODELS.has('inclusionai/ling-3.1-flash-1019'))
   assert.ok(!KNOWN_IMAGE_MODELS.has('inclusionai/ling-3.1-flash-1019:free'))
-  // 2026-11-13: the free Inkling 2 Small row is image-capable; Crouton Alpha's
-  // Image marker left with its retirement.
-  assert.ok(KNOWN_IMAGE_MODELS.has('thinkingmachines/inkling-2-small:free'))
+  // 2026-11-25: Inkling 2 Mini and Gemini 4 Neon are image-capable; the
+  // retired free Inkling 2 Small and Crouton Alpha rows are not listed.
+  assert.ok(!KNOWN_IMAGE_MODELS.has('thinkingmachines/inkling-2-small:free'))
+  assert.ok(KNOWN_IMAGE_MODELS.has('thinkingmachines/inkling-2-mini'))
   assert.ok(KNOWN_IMAGE_MODELS.has('google/gemini-4-carbon'))
+  assert.ok(KNOWN_IMAGE_MODELS.has('google/gemini-4-neon'))
   assert.ok(!KNOWN_IMAGE_MODELS.has('stealth/crouton-alpha'))
   assert.ok(KNOWN_IMAGE_MODELS.has('xai/grok-4.6'))
   assert.ok(KNOWN_IMAGE_MODELS.has('deepseek/deepseek-v4.1-flash'))
@@ -6893,7 +7159,12 @@ test('known image models snapshot has stable anchor entries', () => {
   assert.ok(KNOWN_IMAGE_MODELS.has('deepseek/deepseek-v4.1-flash-fast'))
   assert.ok(KNOWN_IMAGE_MODELS.has('gpt-6-astra'))
   assert.ok(KNOWN_IMAGE_MODELS.has('xai/grok-4.7'))
-  assert.ok(KNOWN_IMAGE_MODELS.has('stepfun/Step-5-Preview'))
+  assert.ok(!KNOWN_IMAGE_MODELS.has('stepfun/Step-5-Preview'))
+  // 2026-12-03 (command-code@1.94.0): the Step 5 graduation keeps image input,
+  // GLM-5.4 arrives with it, and Ergo 1.0 is the launch's one text-only row.
+  assert.ok(KNOWN_IMAGE_MODELS.has('stepfun/Step-5'))
+  assert.ok(KNOWN_IMAGE_MODELS.has('zai-org/GLM-5.4'))
+  assert.ok(!KNOWN_IMAGE_MODELS.has('amazon/ergo-1.0'))
   assert.ok(KNOWN_IMAGE_MODELS.has('xiaomi/mimo-v2.6-flash'))
   assert.ok(KNOWN_IMAGE_MODELS.has('xiaomi/mimo-v2.6-pro'))
   assert.ok(KNOWN_IMAGE_MODELS.has('xiaomi/mimo-v2.6-pro-ultraspeed'))
@@ -6969,7 +7240,12 @@ test('known plan snapshot tiers models by the official plan pages', () => {
   assert.equal(KNOWN_PLANS['mistral/mistral-large-4'], 'go')
   // command-code@1.79.0; the free Glyph Cluster preview is on every tier too.
   assert.equal(KNOWN_PLANS['stealth/glyph-cluster:free'], 'go')
-  assert.equal(KNOWN_PLANS['stepfun/Step-5-Preview'], 'go')
+  assert.equal(KNOWN_PLANS['stepfun/Step-5-Preview'], undefined)
+  // 2026-12-03 (command-code@1.94.0): Ergo 1.0 is Go, and both new Vision rows
+  // start one tier higher at GOAT.
+  assert.equal(KNOWN_PLANS['amazon/ergo-1.0'], 'go')
+  assert.equal(KNOWN_PLANS['stepfun/Step-5'], 'goat')
+  assert.equal(KNOWN_PLANS['zai-org/GLM-5.4'], 'goat')
   assert.equal(KNOWN_PLANS['xiaomi/mimo-v2.6-flash'], 'go')
   assert.equal(KNOWN_PLANS['xiaomi/mimo-v2.6-pro'], 'go')
   // Both retired stealth previews are out of the plan snapshot as well.
@@ -7037,14 +7313,17 @@ test('known plan snapshot tiers models by the official plan pages', () => {
   assert.equal(KNOWN_PLANS['inclusionai/ling-3.1-flash-1019'], 'go')
   assert.equal(planLabel('inclusionai/ling-3.1-flash-1019'), 'Go')
   assert.equal(KNOWN_PLANS['inclusionai/ling-3.1-flash-1019:free'], undefined)
-  // 2026-11-13 (catalog-only sync): the free Inkling 2 Small row is Go on every
-  // source (`minimumPlan: "individual-go"` plus `"all": true`), and Gemini 4
-  // Carbon is Pro-only like its Argon sibling. Crouton Alpha left the map with
-  // its retirement.
-  assert.equal(KNOWN_PLANS['thinkingmachines/inkling-2-small:free'], 'go')
-  assert.equal(planLabel('thinkingmachines/inkling-2-small:free'), 'Go')
+  // 2026-11-25: Inkling 2 Mini is Go on every source and Gemini 4 Neon is
+  // Pro-only like its Argon/Carbon siblings. The retired free Inkling 2 Small
+  // and Crouton Alpha rows are absent from the picker-facing map.
+  assert.equal(KNOWN_PLANS['thinkingmachines/inkling-2-small:free'], undefined)
+  assert.equal(planLabel('thinkingmachines/inkling-2-small:free'), undefined)
+  assert.equal(KNOWN_PLANS['thinkingmachines/inkling-2-mini'], 'go')
+  assert.equal(planLabel('thinkingmachines/inkling-2-mini'), 'Go')
   assert.equal(KNOWN_PLANS['google/gemini-4-carbon'], 'pro')
   assert.equal(planLabel('google/gemini-4-carbon'), 'Pro')
+  assert.equal(KNOWN_PLANS['google/gemini-4-neon'], 'pro')
+  assert.equal(planLabel('google/gemini-4-neon'), 'Pro')
   assert.equal(KNOWN_PLANS['stealth/crouton-alpha'], undefined)
   // 2026-10-24: Kimi K3.1 Pro is Go on every source — `minimumPlan:
   // "individual-go"` in the live catalog and `"all": true` in the pricing page's
@@ -7061,10 +7340,15 @@ test('known plan snapshot tiers models by the official plan pages', () => {
   assert.equal(planLabel('Qwen/Qwen4-Max'), 'Go')
   assert.equal(KNOWN_PLANS['tencent/hy4-flash'], 'go')
   assert.equal(planLabel('tencent/hy4-flash'), 'Go')
-  // 2026-11-17 (1.89.2 sync): Flint is Go on the pricing page and both model
-  // pages ("Go and above"), and leads the picker as a free row.
-  assert.equal(KNOWN_PLANS['recursive/flint-v1.0:free'], 'go')
-  assert.equal(planLabel('recursive/flint-v1.0:free'), 'Go')
+  // 2026-12-04 (catalog-only sync): Flint 1.1 replaces retired v1.0, and all
+  // five new catalog rows start at Go.
+  assert.equal(KNOWN_PLANS['recursive/flint-v1.0:free'], undefined)
+  assert.equal(KNOWN_PLANS['recursive/flint-v1.1:free'], 'go')
+  assert.equal(planLabel('recursive/flint-v1.1:free'), 'Go')
+  assert.equal(KNOWN_PLANS['minimax/minimax-m4'], 'go')
+  assert.equal(KNOWN_PLANS['thinkingmachines/inkling-2-small'], 'go')
+  assert.equal(KNOWN_PLANS['reflection/beam-contributor:free'], 'go')
+  assert.equal(KNOWN_PLANS['subquadratic/subq-savant-1.4'], 'go')
   // 2026-11-18 (1.89.3 sync): Hy4 is Go on catalog, artifact registry row and
   // pricing availability alike; the OpenAI 6.2 pair splits the tiers its
   // predecessors held — Sol at Pro, Astra at Provider.
@@ -7133,20 +7417,21 @@ test('known deals snapshot has anchors and expiry-aware labels', () => {
   assert.equal(isFreeModel('inclusionai/ling-3.1-flash-1019:free'), false)
   // The paid graduation is priced normally and carries no deal.
   assert.equal(KNOWN_DEALS['inclusionai/ling-3.1-flash-1019'], undefined)
-  // 2026-11-13 (catalog-only sync): the free Inkling 2 Small launch row carries
-  // the undated "while the free tier lasts" terms — no `expiresAt`, so the badge
-  // never lapses on a clock. Crouton Alpha's FREE entry left with its
-  // retirement.
-  assert.equal(KNOWN_DEALS['thinkingmachines/inkling-2-small:free']?.label, 'FREE')
-  assert.equal(KNOWN_DEALS['thinkingmachines/inkling-2-small:free']?.free, true)
-  assert.equal(KNOWN_DEALS['thinkingmachines/inkling-2-small:free']?.expiresAt, undefined)
-  assert.equal(isFreeModel('thinkingmachines/inkling-2-small:free'), true)
-  // 2026-11-17 (1.89.2 sync): Flint carries the same undated 100%-off FREE
-  // terms ("while the free tier lasts", 1,000 requests/day), no end instant.
-  assert.equal(KNOWN_DEALS['recursive/flint-v1.0:free']?.label, 'FREE')
-  assert.equal(KNOWN_DEALS['recursive/flint-v1.0:free']?.free, true)
-  assert.equal(KNOWN_DEALS['recursive/flint-v1.0:free']?.expiresAt, undefined)
-  assert.equal(isFreeModel('recursive/flint-v1.0:free'), true)
+  // 2026-11-25: the retired free Inkling 2 Small row has no badge left; its
+  // ZDR verdict is unchanged, but it no longer leads the free-model sort.
+  // 2026-12-04 (catalog-only sync): Flint 1.1 replaces retired v1.0, and
+  // Beam 1.0 Contributor launches alongside it — both undated 100%-off FREE
+  // ("while the free tier lasts", 1,000 requests/day), no end instant.
+  assert.equal(KNOWN_DEALS['recursive/flint-v1.0:free'], undefined)
+  assert.equal(isFreeModel('recursive/flint-v1.0:free'), false)
+  assert.equal(KNOWN_DEALS['recursive/flint-v1.1:free']?.label, 'FREE')
+  assert.equal(KNOWN_DEALS['recursive/flint-v1.1:free']?.free, true)
+  assert.equal(KNOWN_DEALS['recursive/flint-v1.1:free']?.expiresAt, undefined)
+  assert.equal(isFreeModel('recursive/flint-v1.1:free'), true)
+  assert.equal(KNOWN_DEALS['reflection/beam-contributor:free']?.label, 'FREE')
+  assert.equal(KNOWN_DEALS['reflection/beam-contributor:free']?.free, true)
+  assert.equal(KNOWN_DEALS['reflection/beam-contributor:free']?.expiresAt, undefined)
+  assert.equal(isFreeModel('reflection/beam-contributor:free'), true)
   assert.equal(KNOWN_DEALS['stealth/crouton-alpha'], undefined)
   assert.equal(isFreeModel('stealth/crouton-alpha'), false)
   // command-code@1.79.0; the free Glyph Cluster preview carries the same
@@ -7389,7 +7674,7 @@ test('CLI version and API base constants are stable', () => {
   // record — what each upstream version added and what was re-verified unchanged — lives
   // in CHANGELOG.md (whose newest published entry may lag the pinned constant); this
   // assertion pins the constant only.
-  assert.equal(COMMAND_CODE_CLI_VERSION, '1.89.3')
+  assert.equal(COMMAND_CODE_CLI_VERSION, '1.94.0')
   assert.equal(DEFAULT_API_BASE, 'https://api.commandcode.ai')
 })
 
@@ -7524,8 +7809,67 @@ test('stream() rotates past an invalid-credential account (401)', async () => {
     },
   })
   await collect(adapter.stream({ provider: 'commandcode', model: 'm', messages: [userMessage('hi')] }))
-  assert.deepEqual(calls.map((call) => call.key), ['key-1', 'key-2'])
+  // key-1 gets a 401 on chat, is confirmed revoked via /alpha/whoami, then rotates to key-2.
+  assert.deepEqual(calls.map((call) => call.key), ['key-1', 'key-1', 'key-2'])
   assert.deepEqual(rotated, [['key-1', 'invalid-credential']])
+})
+
+test('stream() downgrades transient 401 to unavailable when /alpha/whoami confirms key is still alive', async () => {
+  const calls: Array<{ url: string; key: string }> = []
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    const auth = new Headers(init?.headers).get('authorization') ?? ''
+    const key = auth.replace(/^Bearer\s+/i, '')
+    calls.push({ url, key })
+    if (url.endsWith('/alpha/whoami') && key === 'key-1') {
+      return new Response(JSON.stringify({ user: { id: 'u1' } }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    if (key === 'key-1') {
+      return new Response(JSON.stringify({ error: { code: 'UNAUTHORIZED' } }), { status: 401 })
+    }
+    return new Response(FINISH_STREAM, { status: 200 })
+  }
+  const rotated: Array<[string, string]> = []
+  const adapter = makeAdapter({
+    fetchImpl,
+    resolveApiKey: async () => 'key-1',
+    rotateApiKey: async (rejected, rejection) => {
+      rotated.push([rejected, rejection])
+      return 'key-2'
+    },
+  })
+  await collect(adapter.stream({ provider: 'commandcode', model: 'm', messages: [userMessage('hi')] }))
+  assert.deepEqual(rotated, [['key-1', 'unavailable']])
+  assert.equal(calls.some((call) => call.url.endsWith('/alpha/whoami') && call.key === 'key-1'), true)
+})
+
+test('stream() strips surrogate tool patterns on all models and inlines non-root $ref only for Google models', async () => {
+  const bodies: Array<Record<string, unknown>> = []
+  const okOpenAi = 'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+  const fetchImpl: typeof fetch = async (_input, init) => {
+    if (typeof init?.body === 'string') bodies.push(JSON.parse(init.body) as Record<string, unknown>)
+    return new Response(okOpenAi, { status: 200 })
+  }
+  const toolSchema = {
+    type: 'object',
+    properties: {
+      path: { type: 'string', pattern: '^[^\\uD800-\\uDFFF]*$' },
+      base: { type: 'object', properties: { x: { type: 'number' } } },
+      copy: { $ref: '#/properties/base' },
+    },
+  }
+  const adapter = makeAdapter({ options: OPENAI_OPTIONS, fetchImpl })
+  const tool = { name: 'demo', description: 'demo', parameters: toolSchema }
+  await collect(adapter.stream({ provider: 'commandcode', model: 'deepseek/deepseek-v4.1-flash', messages: [userMessage('hi')], tools: [tool] }))
+  await collect(adapter.stream({ provider: 'commandcode', model: 'google/gemini-3.8-flash', messages: [userMessage('hi')], tools: [tool] }))
+  const nonGoogleParams = ((bodies[0]!.tools as Array<{ function: { parameters: Record<string, unknown> } }>)[0]!).function.parameters
+  const googleParams = ((bodies[1]!.tools as Array<{ function: { parameters: Record<string, unknown> } }>)[0]!).function.parameters
+  const nonGoogleProps = nonGoogleParams.properties as Record<string, Record<string, unknown>>
+  const googleProps = googleParams.properties as Record<string, Record<string, unknown>>
+  assert.equal(nonGoogleProps.path!.pattern, undefined, 'surrogate pattern must be stripped on non-Google models too')
+  assert.equal(nonGoogleProps.copy!.$ref, '#/properties/base', 'non-Google models keep non-root $ref untouched')
+  assert.equal(googleProps.path!.pattern, undefined, 'surrogate pattern must be stripped on Google models')
+  assert.deepEqual(googleProps.copy, { type: 'object', properties: { x: { type: 'number' } } })
 })
 
 test('stream() surfaces the 429 when rotation offers no other account', async () => {
@@ -7957,7 +8301,7 @@ test('账号轮换后的错误不继承上一账号的权限拒绝注记', async
     assert.doesNotMatch(actual.message, /已回退 CLI 直连/u)
     return true
   })
-  assert.deepEqual(paths, ['/provider/v1/messages:key-1', '/alpha/generate:key-1', '/provider/v1/messages:key-2'])
+  assert.deepEqual(paths, ['/provider/v1/messages:key-1', '/alpha/generate:key-1', '/alpha/whoami:key-1', '/provider/v1/messages:key-2'])
 })
 
 test('stream() does not blame an account for a 5xx that carries no window-limit code', async () => {
@@ -8929,6 +9273,7 @@ for (const protocol of ['cli', 'openai'] as const) {
       assert.equal(e.code, 'REASONING_LIMIT')
       assert.match(e.message, /max_tokens=131072/)
       assert.match(e.message, /outputTokens=65536/)
+      assert.match(e.message, /reasoningTokens=65536/)
       return true
     })
     assert.equal(seen.some(chunk => chunk.type === 'finish'), false, 'DSH must receive only its error finish')
@@ -9454,12 +9799,17 @@ test('every new-arrival model carries an output ceiling or is left to runtime le
   // for both Carbon and Argon), and the free Inkling 2 Small row resolves on a
   // two-provider unanimous vote (openrouter and opencode both file 131 072).
   assert.equal(MODEL_OUTPUT_TOKEN_LIMITS.get('google/gemini-4-carbon'), 32_768)
-  assert.equal(MODEL_OUTPUT_TOKEN_LIMITS.get('thinkingmachines/inkling-2-small:free'), 131_072)
+  // 2026-11-25: models.dev files 65,536 for both new rows; the retired free
+  // Inkling 2 Small id left this generated table with `KNOWN_PLANS`.
+  assert.equal(MODEL_OUTPUT_TOKEN_LIMITS.get('google/gemini-4-neon'), 65_536)
+  assert.equal(MODEL_OUTPUT_TOKEN_LIMITS.get('thinkingmachines/inkling-2-mini'), 65_536)
+  assert.equal(MODEL_OUTPUT_TOKEN_LIMITS.get('thinkingmachines/inkling-2-small:free'), undefined)
   // 2026-11-17 (1.89.2 sync): models.dev now files single unanimous rows for
   // Qwen 4 Max (262144) and the free Flint row (235929), so both got a ceiling
   // on this run; Hy4 Flash still has only conflicting values and stays out.
   assert.equal(MODEL_OUTPUT_TOKEN_LIMITS.get('Qwen/Qwen4-Max'), 262_144)
-  assert.equal(MODEL_OUTPUT_TOKEN_LIMITS.get('recursive/flint-v1.0:free'), 235_929)
+  assert.equal(MODEL_OUTPUT_TOKEN_LIMITS.get('recursive/flint-v1.0:free'), undefined)
+  assert.equal(MODEL_OUTPUT_TOKEN_LIMITS.get('recursive/flint-v1.1:free'), 235_929)
   assert.equal(MODEL_OUTPUT_TOKEN_LIMITS.get('tencent/hy4-flash'), undefined)
   // 2026-11-18 (1.89.3 sync): the OpenAI 6.2 pair resolves on OpenAI's own row
   // at 128 000 — the same ceiling models.dev files for every `gpt-6*`/`gpt-6.1*`
@@ -9468,6 +9818,22 @@ test('every new-arrival model carries an output ceiling or is left to runtime le
   assert.equal(MODEL_OUTPUT_TOKEN_LIMITS.get('gpt-6.2-astra'), 128_000)
   assert.equal(MODEL_OUTPUT_TOKEN_LIMITS.get('gpt-6.2-sol'), 128_000)
   assert.equal(MODEL_OUTPUT_TOKEN_LIMITS.get('tencent/hy4'), undefined)
+  // 2026-12-03 (1.94.0 sync): all three new rows resolve from their vendor's own
+  // models.dev entry — 131 072 for Ergo 1.0 and GLM-5.4, 65 536 for Step 5 — and
+  // the retired `stepfun/Step-5-Preview` id left this generated table with
+  // `KNOWN_PLANS` (its 65 536 row moved to the paid graduation).
+  assert.equal(MODEL_OUTPUT_TOKEN_LIMITS.get('amazon/ergo-1.0'), 131_072)
+  assert.equal(MODEL_OUTPUT_TOKEN_LIMITS.get('stepfun/Step-5'), 65_536)
+  assert.equal(MODEL_OUTPUT_TOKEN_LIMITS.get('zai-org/GLM-5.4'), 131_072)
+  assert.equal(MODEL_OUTPUT_TOKEN_LIMITS.get('stepfun/Step-5-Preview'), undefined)
+  // 2026-12-04 (catalog-only sync): MiniMax M4 (262 144), Inkling 2 Small
+  // (262 144), Flint 1.1 (235 929) and SubQ Savant 1.4 (4 194 304) all carry
+  // ceilings; Beam 1.0 Contributor is absent from models.dev and stays on
+  // runtime learning.
+  assert.equal(MODEL_OUTPUT_TOKEN_LIMITS.get('minimax/minimax-m4'), 262_144)
+  assert.equal(MODEL_OUTPUT_TOKEN_LIMITS.get('thinkingmachines/inkling-2-small'), 262_144)
+  assert.equal(MODEL_OUTPUT_TOKEN_LIMITS.get('subquadratic/subq-savant-1.4'), 4_194_304)
+  assert.equal(MODEL_OUTPUT_TOKEN_LIMITS.get('reflection/beam-contributor:free'), undefined)
   // Crouton Alpha's 943 718 row did NOT survive the 2026-11-10 check: models.dev
   // renamed its entries to `crouton-alpha-free` and files 270 000, so the
   // generator found neither a vendor row nor a unanimous one and left the id to

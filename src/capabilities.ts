@@ -115,7 +115,50 @@
  * snapshot in its own module
  * confines those frequent sync diffs here: src/adapter.ts holds only the stable
  * wire/runtime logic. The read helpers live here too, for the same reason.
- *
+ * The 2026-11-25 check moves the pinned constant 1.89.3 -> 1.93.3. The catalog
+ * advances to 105 served rows with two new picker-facing ids: Gemini 4 Neon
+ * (`google/gemini-4-neon`, Pro, 1M context, text + image, efforts
+ * low/medium/high/xhigh, $3/$15/$0.15) and Inkling 2 Mini
+ * (`thinkingmachines/inkling-2-mini`, Go, 1,048,576 context, text + image,
+ * efforts off/low/medium/high/max, $0.075/$0.30/$0.015). The free Inkling 2
+ * Small row is hidden in `?view=client` and leaves the picker-facing maps;
+ * its `zdr:false` verdict is still served, so it stays in the ZDR set.
+ * `z-ai/glm-5.3-flashx` is `zdr:true` in the catalog and leaves the artifact's
+  * negated set, so it leaves `KNOWN_NON_ZDR_MODELS`. The CLI bump itself is
+  * UI/telemetry only: no provider route, provider header or chat wire change.
+  * The 2026-11-30 check moves the pinned constant 1.93.3 -> 1.93.5. CLI 1.93.4
+  * and 1.93.5 are permission, queued-prompt and terminal UX fixes
+  * (Deny-and-steer, batch denial that keeps approved calls, copy over SSH/tmux,
+  * narrow-terminal tables, a `cmd login` hint for unauthenticated users). A
+  * static diff of the two CLI artifacts finds no change to efforts,
+  * subscriptions, ZDR exceptions or registry models, and all seven
+  * `candidateDiffs` maps against the local snapshots are empty: no membership
+  * moves, only the pinned header and this evidence note change. Version stamps
+  * in older inline comments name the artifact read at that earlier check.
+  * The 2026-12-03 check moves the pinned constant 1.93.5 -> 1.94.0. CLI 1.94.0
+  * is sessions-messaging, a no-account BYOK start (`ctrl+o` at sign-in) and a
+  * project-folder trust fix — no provider route, provider header or chat wire
+  * change; 1.93.6 adds `/autocompact` and richer `cmd acp` usage. The catalog
+  * advances to 107 default / 125 `?view=client` rows with three new picker-facing
+  * ids and one retirement at `hidden:true`: `amazon/ergo-1.0` (Go, 1,048,576
+  * context, TEXT ONLY, five effort levels, `zdr:true`), `stepfun/Step-5` (GOAT,
+  1M context, text + image, five levels, `zdr:false`), `zai-org/GLM-5.4` (GOAT,
+  1M context, text + image, low/high/max, `zdr:true`) and the retirement of
+  `stepfun/Step-5-Preview`, whose paid GOAT-tier graduation replaces it. The ZDR
+  union goes 20 -> 21 on `stepfun/Step-5` alone; subscriptions, peak-pricing
+  membership, deals and the peak windows are unchanged. The artifact still
+  bundles no effort map (rows are the only artifact-side source) and
+  `knownModelSupportsZdr` remains the one catalog-backed anchor.
+  * The 2026-12-04 catalog-only sync keeps the pinned CLI constant at 1.94.0
+  * (no new npm release). The catalog advances to 111 default / 130
+  * `?view=client` rows: +5 picker-facing ids (`minimax/minimax-m4`,
+  * `thinkingmachines/inkling-2-small`, `recursive/flint-v1.1:free`,
+  * `reflection/beam-contributor:free`, `subquadratic/subq-savant-1.4`, all Go)
+  * and one retirement (`recursive/flint-v1.0:free`, flipped `hidden:true` and
+  * replaced by v1.1 while keeping its ZDR verdict). The ZDR union goes 21 -> 24
+  * (+flint-v1.1:free, +beam-contributor:free, +subq-savant-1.4 from
+  * `?view=client`); subscriptions and peak pricing are unchanged.
+  *
  * Ported from pi-commandcode-provider (MIT); originally part of src/adapter.ts
  * and split out so upstream syncs stay reviewable.
  */
@@ -206,6 +249,11 @@ export const KNOWN_EFFORTS: Readonly<Record<string, readonly string[]>> = {
   // `?view=client` `reasoningEfforts`, which the artifact registry row repeats
   // verbatim.
   'google/gemini-4-carbon': ['low', 'medium', 'high'],
+  // 2026-11-25 (catalog + 1.93.3 artifact sync): the Pro-tier Neon sibling of
+  // Argon and Carbon serves four selectable levels — no `max`, unlike the
+  // GPT-6.2 pair. The pricing slug `gemini-4-neon` is an explicit reviewed
+  // alias, not an inferred identity.
+  'google/gemini-4-neon': ['low', 'medium', 'high', 'xhigh'],
   'google/gemini-3.1-flash-lite': ['low', 'medium', 'high'],
   'google/gemini-3.5-flash': ['low', 'medium', 'high'],
   'google/gemini-3.5-flash-lite': ['low', 'medium', 'high'],
@@ -234,10 +282,21 @@ export const KNOWN_EFFORTS: Readonly<Record<string, readonly string[]>> = {
   // four plan pages dropped it — the same path the other free previews took.
   // It served the five-level set. The id stays in `KNOWN_NON_ZDR_MODELS`
   // because both sources still serve its `zdr:false` verdict.
+  // 2026-12-04 (catalog-only sync): Reflection's Beam 1.0 Contributor is a
+  // text-only free Go row with 1M context, 131K output ceiling, `zdr:false`
+  // and the full five-level set in `?view=client`. Absent from CLI 1.94.0.
+  'reflection/beam-contributor:free': ['low', 'medium', 'high', 'xhigh', 'max'],
   'sakana/fugu-ultra': ['high', 'xhigh'],
-  // command-code@1.60.0; same three-level set as its Step 3.x Flash siblings,
-  // which still reason automatically with no levels and stay out of this map.
-  'stepfun/Step-5-Preview': ['low', 'medium', 'high'],
+  // command-code@1.60.0 shipped the Step-5 Preview with the same three-level set
+  // as its Step 3.x Flash siblings, which still reason automatically with no
+  // levels and stay out of this map. The 2026-12-03 check retires the Preview
+  // row from every picker-facing table: `?view=client` flips it to
+  // `hidden:true`, it leaves the default catalog view, and the pricing page, the
+  // models docs page and all four plan pages stop serving it — the same path the
+  // other previews took. Its `zdr:false` verdict is still served, so
+  // `KNOWN_NON_ZDR_MODELS` keeps it. The paid graduation takes over this slot in
+  // command-code@1.94.0.
+  'stepfun/Step-5': ['low', 'medium', 'high', 'xhigh', 'max'],
   // 2026-11-18 (catalog + 1.89.3 artifact sync): the paid Hy4 flagship serves
   // the same three selectable levels as its Preview sibling, and is the family's
   // first member the artifact registers in the same release that launches it.
@@ -257,6 +316,12 @@ export const KNOWN_EFFORTS: Readonly<Record<string, readonly string[]>> = {
   'z-ai/glm-5.3-flashx': ['low', 'high', 'max'],
   'zai-org/GLM-5.2': ['high', 'max'],
   'zai-org/GLM-5.3': ['low', 'high', 'max'],
+  // 2026-12-03 (catalog + command-code@1.94.0 artifact sync): the GLM-5.4
+  // flagship is catalog-first — `?view=client` serves the three levels and the
+  // 1.94.0 registry row repeats them verbatim — and it is GOAT-tier with image
+  // input (see `KNOWN_IMAGE_MODELS` / `KNOWN_PLANS`). It shares the three-level
+  // set of the `z-ai/glm-5.3-flash*` siblings; no `medium`, no `xhigh`.
+  'zai-org/GLM-5.4': ['low', 'high', 'max'],
   // Muse Spark family: selectable levels in command-code@1.45.0, `max` added to
   // 1.3 in 1.48.0 (1.3-contributor keeps the four-level set).
   'meta/muse-spark-1.1': ['low', 'medium', 'high', 'xhigh'],
@@ -278,6 +343,11 @@ export const KNOWN_EFFORTS: Readonly<Record<string, readonly string[]>> = {
   'meta/muse-spark-open': ['low', 'medium', 'high'],
   // 2026-10-14; open vision-language reasoning model, Go tier.
   'nvidia/nemotron-3.5-super-vl': ['low', 'medium', 'high'],
+  // 2026-12-03 (catalog + command-code@1.94.0 artifact sync): Amazon's Ergo 1.0
+  // is the first `amazon/` row and the only text-only model in this launch set.
+  // `?view=client` and the 1.94.0 registry row agree on the full five-level set,
+  // on Go-tier availability and on `zdr:true`.
+  'amazon/ergo-1.0': ['low', 'medium', 'high', 'xhigh', 'max'],
   // command-code@1.49.0; the full five-level set.
   'gpt-6-astra': ['low', 'medium', 'high', 'xhigh', 'max'],
   // command-code@1.64.0: Claude Opus 5.5 and the GPT-6 Sol / Luna pair, the only
@@ -299,6 +369,14 @@ export const KNOWN_EFFORTS: Readonly<Record<string, readonly string[]>> = {
   // the default catalog view, the pricing page and the models docs page — the
   // same retirement path `inclusionai/ling-3.1-flash:free` took.
   'minimax/minimax-m3.1-flash': ['low', 'medium', 'high', 'xhigh', 'max'],
+  // 2026-12-04 (catalog-only sync): MiniMax M4 is a Go-tier multimodal
+  // flagship with 1M context, `zdr:true`, and the full five-level effort set
+  // in `?view=client`. Absent from CLI 1.94.0.
+  'minimax/minimax-m4': ['low', 'medium', 'high', 'xhigh', 'max'],
+  // 2026-12-04 (catalog-only sync): SubQ Savant 1.4 is a Go-tier multimodal
+  // 4M-context reasoning model with three selectable levels (`low`/`high`/`max`)
+  // and `zdr:false` in `?view=client`. Absent from CLI 1.94.0.
+  'subquadratic/subq-savant-1.4': ['low', 'high', 'max'],
   // `stealth/space-bunny-alpha` (command-code@1.65.0, `max` added by 1.73.4)
   // was RETIRED by command-code@1.74.3: the artifact drops its own four-level
   // effort list and ships the row as `hidden` instead, the official Desktop
@@ -345,14 +423,21 @@ export const KNOWN_EFFORTS: Readonly<Record<string, readonly string[]>> = {
   // `ling-3.1-flash`. Text-only input (see `KNOWN_IMAGE_MODELS`) and Go tier
   // (see `KNOWN_PLANS`).
   'inclusionai/ling-3.1-flash-1019': ['low', 'medium', 'high'],
-  // 2026-11-13 (catalog-only sync; the 1.89.0 artifact names it now):
-  // `thinkingmachines/inkling-2-small:free`, the free Inkling 2 Small launch
-  // row — four selectable levels, the same `low`/`medium`/`high`/`max` set the
-  // free Glyph Cluster preview carries (no `xhigh`), repeated by the registry
-  // row. Its paid siblings `thinkingmachines/inkling` and
-  // `thinkingmachines/inkling-small` stay in `KNOWN_THINKING_MODELS`: they
-  // serve no `reasoningEfforts` at all.
-  'thinkingmachines/inkling-2-small:free': ['low', 'medium', 'high', 'max'],
+  // 2026-11-25 (catalog + 1.93.3 artifact sync): the compact Inkling 2 Mini
+  // is the first paid selectable-effort Inkling row — five levels including
+  // `off`, one more than the former free Inkling 2 Small sibling. The pricing
+  // slug `inkling-2-mini` is an explicit reviewed alias. The two older paid
+  // siblings stay in `KNOWN_THINKING_MODELS`: they serve no `reasoningEfforts`.
+  'thinkingmachines/inkling-2-mini': ['off', 'low', 'medium', 'high', 'max'],
+  // 2026-12-04 (catalog-only sync): paid graduation of Inkling 2 Small — Go
+  // tier, 1M context, 128K output ceiling, text + image, `zdr:true`, and four
+  // selectable levels (no `xhigh`, no `off`) in `?view=client`.
+  'thinkingmachines/inkling-2-small': ['low', 'medium', 'high', 'max'],
+  // `thinkingmachines/inkling-2-small:free` left this map on 2026-11-25 with
+  // the rest of the picker-facing tables: the row is `hidden` in
+  // `?view=client`, gone from the default catalog view, the pricing page, the
+  // models docs page and all four plan pages. Its `zdr:false` verdict is still
+  // served, so `KNOWN_NON_ZDR_MODELS` keeps it.
   // `stealth/crouton-alpha` (the 2026-11-04 stealth preview, five levels) left
   // this map on 2026-11-13 with the rest of the picker-facing tables: the row
   // went `hidden` in `?view=client`, left the default catalog view, and was
@@ -458,6 +543,9 @@ export const KNOWN_IMAGE_MODELS: ReadonlySet<string> = new Set([
   // 2026-11-13 (catalog-only sync): inputModalities:["text","image"] in
   // `?view=client` and the models docs page's Vision capability label.
   'google/gemini-4-carbon',
+  // 2026-11-25: inputModalities:["text","image"] in `?view=client`, the 1.93.3
+  // registry row, `caps.vision: true` and the models docs page.
+  'google/gemini-4-neon',
   'google/gemini-3.1-flash-lite',
   'google/gemini-3.5-flash',
   'google/gemini-3.5-flash-lite',
@@ -517,6 +605,9 @@ export const KNOWN_IMAGE_MODELS: ReadonlySet<string> = new Set([
   // Vision. The `:free` twin left this map with the other snapshots on
   // 2026-10-23 (promo lapsed, row hidden).
   'minimax/minimax-m3.1-flash',
+  // 2026-12-04 (catalog-only sync): inputModalities:["text","image"] in
+  // `?view=client` and `caps.vision: true` on the pricing page.
+  'minimax/minimax-m4',
   'moonshotai/Kimi-K2.5',
   'moonshotai/Kimi-K2.6',
   'moonshotai/Kimi-K2.7-Code',
@@ -532,17 +623,28 @@ export const KNOWN_IMAGE_MODELS: ReadonlySet<string> = new Set([
   // with the other snapshots (promo lapsed, row hidden).
   'ornith/ornith-1.5-122b',
   'sakana/fugu-ultra',
-  // 2026-11-13 (catalog-only sync): inputModalities:["text","image"] in
-  // `?view=client`, and both the pricing page (`caps.vision: true`) and the
-  // models docs page mark the row Vision.
-  'thinkingmachines/inkling-2-small:free',
+  // 2026-11-25: inputModalities:["text","image"] in `?view=client`, the 1.93.3
+  // registry row, `caps.vision: true` and the models docs page.
+  'thinkingmachines/inkling-2-mini',
+  // 2026-12-04 (catalog-only sync): inputModalities:["text","image"] in
+  // `?view=client` and `caps.vision: true` on the pricing page.
+  'thinkingmachines/inkling-2-small',
+  // `thinkingmachines/inkling-2-small:free` left this map on 2026-11-25 with
+  // the other picker-facing tables after its retirement; see `KNOWN_EFFORTS`.
   // `stealth/crouton-alpha` (the first stealth preview with image input) left
   // this map on 2026-11-13 with the rest of the picker-facing tables — the row
   // is `hidden` in `?view=client` and gone from every public page.
   // command-code@1.65.0; Vision per the official registry and inputModalities.
   'stepfun/Step-3.7-Flash',
-  // command-code@1.60.0; Vision per the official registry and inputModalities.
-  'stepfun/Step-5-Preview',
+  // 2026-12-03 (catalog + command-code@1.94.0 artifact sync): the paid Step 5
+  // graduation keeps the image input its Preview carried — `inputModalities` is
+  // `["text","image"]` in `?view=client` and in the registry row. The Preview
+  // row left this map in the same check when `?view=client` flipped it `hidden`;
+  // see `KNOWN_EFFORTS`.
+  'stepfun/Step-5',
+  // 2026-12-04 (catalog-only sync): inputModalities:["text","image"] in
+  // `?view=client` and `caps.vision: true` on the pricing page.
+  'subquadratic/subq-savant-1.4',
   'thinkingmachines/inkling',
   'thinkingmachines/inkling-small',
   'xai/grok-4.5',
@@ -562,6 +664,12 @@ export const KNOWN_IMAGE_MODELS: ReadonlySet<string> = new Set([
   'z-ai/glm-5.3-flash',
   // command-code@1.57.0; Vision per the official registry and inputModalities.
   'z-ai/glm-5.3-flashx',
+  // 2026-12-03 (catalog + command-code@1.94.0 artifact sync): `caps.vision` is
+  // true on the pricing page and the models docs page marks the row Vision,
+  // matching `inputModalities:["text","image"]` in `?view=client` and in the
+  // registry row. Its `amazon/ergo-1.0` launch sibling is text-only and stays
+  // out of this set.
+  'zai-org/GLM-5.4',
 ])
 
 /**
@@ -705,6 +813,9 @@ export const KNOWN_NON_ZDR_MODELS: ReadonlySet<string> = new Set([
   // it — the same path `stealth/cat-jam:free` took at 1.82.4. At the 1.86.1
   // sync the two sources agree on it.
   'reflection/beam:free',
+  // 2026-12-04 (catalog-only sync): `?view=client` serves `zdr:false` for the
+  // free Beam 1.0 Contributor row; absent from the 1.94.0 artifact.
+  'reflection/beam-contributor:free',
   'sakana/fugu-ultra',
   // command-code@1.79.0. The free Glyph Cluster preview is the ONE entry here
   // whose exclusion the official pricing page states in prose rather than
@@ -724,7 +835,17 @@ export const KNOWN_NON_ZDR_MODELS: ReadonlySet<string> = new Set([
   // items 15/16).
   'stealth/crouton-alpha',
   'stepfun/Step-3.7-Flash',
+  // 2026-12-03 (catalog + command-code@1.94.0 artifact sync): both Step rows serve
+  // `zdr:false` — the paid graduation AND the Preview that went `hidden` in the
+  // same check. The Preview keeps its entry for the reason every retired row
+  // here does: retirement alone is not coverage evidence, and a stale session
+  // still asking for it must get a truthful refusal rather than a silent route
+  // through a retaining upstream.
+  'stepfun/Step-5',
   'stepfun/Step-5-Preview',
+  // 2026-12-04 (catalog-only sync): `?view=client` serves `zdr:false` for SubQ
+  // Savant 1.4; absent from the 1.94.0 artifact.
+  'subquadratic/subq-savant-1.4',
   // The Hy4 family LEFT this set on 2026-11-18, both ids in one release:
   // `?view=client` now serves `zdr:true` for `tencent/hy4-preview` (an exception
   // here since 1.86.1) and for `tencent/hy4-flash` (admitted catalog-first on
@@ -743,8 +864,15 @@ export const KNOWN_NON_ZDR_MODELS: ReadonlySet<string> = new Set([
   // CLI's negated set and `?view=client` serve `zdr:false`, and the pricing page
   // states it outright ("Not routed under ZDR"); the union is unambiguous.
   'recursive/flint-v1.0:free',
+  // 2026-12-04 (catalog-only sync): `?view=client` serves `zdr:false` for
+  // Flint 1.1 (which replaces v1.0 in the picker; v1.0 keeps its entry above
+  // because retirement alone is not coverage evidence).
+  'recursive/flint-v1.1:free',
   'xiaomi/mimo-v2.6-pro-ultraspeed',
-  'z-ai/glm-5.3-flashx',
+  // 2026-11-25: `z-ai/glm-5.3-flashx` LEFT on two agreeing sources — the
+  // catalog serves `zdr:true` and the 1.93.3 artifact dropped it from the
+  // negated set. Its pricing row, plan tier, effort list and vendored price row
+  // remain; only the ZDR verdict moved.
 ])
 
 /**
@@ -807,11 +935,11 @@ export const KNOWN_THINKING_MODELS: ReadonlySet<string> = new Set([
   // `:free` twin — the same capability under a dated promo id — left this map on
   // 2026-10-23 when that promo lapsed and the row went hidden.
   'ornith/ornith-1.5-122b',
-  // 2026-11-17 (catalog + 1.89.2 artifact sync): the free Flint row carries
-  // `reasoning: true` with no `reasoningEfforts` in both sources, so it thinks
-  // automatically and gets no selector. Its open-weight MoE is `caps.reasoning`
-  // on the pricing page; the 1.89.2 registry row agrees.
-  'recursive/flint-v1.0:free',
+  // 2026-12-04 (catalog-only sync): `recursive/flint-v1.1:free` replaces the
+  // now-hidden `recursive/flint-v1.0:free` — `reasoning: true` on the pricing
+  // page with `reasoningEfforts: null` in `?view=client`, so it thinks
+  // automatically and gets no selector.
+  'recursive/flint-v1.1:free',
 ])
 
 /**
@@ -965,6 +1093,8 @@ export function pinsTemperature(modelId: string): boolean {
  * is never absent when the body is built.
  */
 export const MODEL_OUTPUT_TOKEN_LIMITS: ReadonlyMap<string, number> = new Map([
+  // 8 provider(s), unanimous
+  ['amazon/ergo-1.0', 131072],
   // anthropic
   ['claude-fable-5', 128000],
   // anthropic
@@ -1013,6 +1143,8 @@ export const MODEL_OUTPUT_TOKEN_LIMITS: ReadonlyMap<string, number> = new Map([
   ['google/gemini-4-argon', 32768],
   // google
   ['google/gemini-4-carbon', 32768],
+  // google
+  ['google/gemini-4-neon', 65536],
   // openai
   ['gpt-5.3-codex', 128000],
   // openai
@@ -1041,7 +1173,7 @@ export const MODEL_OUTPUT_TOKEN_LIMITS: ReadonlyMap<string, number> = new Map([
   ['gpt-6.2-astra', 128000],
   // openai
   ['gpt-6.2-sol', 128000],
-  // 2 provider(s), unanimous
+  // hand-recorded, see MANUAL_CEILINGS
   ['inclusionai/ling-3.1-flash-1019', 262144],
   // 2 provider(s), unanimous
   ['meituan/LongCat-2.0', 131072],
@@ -1060,13 +1192,13 @@ export const MODEL_OUTPUT_TOKEN_LIMITS: ReadonlyMap<string, number> = new Map([
   // minimax
   ['minimax/minimax-m3.1-flash', 524288],
   // minimax
+  ['minimax/minimax-m4', 262144],
+  // minimax
   ['MiniMaxAI/MiniMax-M2.5', 131072],
   // minimax
   ['MiniMaxAI/MiniMax-M2.7', 131072],
   // minimax
   ['MiniMaxAI/MiniMax-M3', 524288],
-  // 9 provider(s), unanimous
-  ['mistral/mistral-large-4', 262144],
   // moonshotai
   ['moonshotai/Kimi-K2.6', 262144],
   // moonshotai
@@ -1081,8 +1213,6 @@ export const MODEL_OUTPUT_TOKEN_LIMITS: ReadonlyMap<string, number> = new Map([
   ['nvidia/nemotron-3-ultra-550b-a55b', 65536],
   // 1 provider(s), unanimous
   ['ornith/ornith-1.5-122b', 32768],
-  // alibaba
-  ['Qwen/Qwen3.6-Max-Preview', 65536],
   // alibaba
   ['Qwen/Qwen3.6-Plus', 65536],
   // alibaba
@@ -1101,10 +1231,10 @@ export const MODEL_OUTPUT_TOKEN_LIMITS: ReadonlyMap<string, number> = new Map([
   ['Qwen/Qwen3.8-Max-Prime', 131072],
   // alibaba
   ['Qwen/Qwen3.8-Omni-Flash', 131072],
-  // 1 provider(s), unanimous
+  // alibaba
   ['Qwen/Qwen4-Max', 262144],
   // 1 provider(s), unanimous
-  ['recursive/flint-v1.0:free', 235929],
+  ['recursive/flint-v1.1:free', 235929],
   // sakana
   ['sakana/fugu-ultra', 1000000],
   // 1 provider(s), unanimous
@@ -1114,13 +1244,17 @@ export const MODEL_OUTPUT_TOKEN_LIMITS: ReadonlyMap<string, number> = new Map([
   // stepfun
   ['stepfun/Step-3.7-Flash', 256000],
   // stepfun
-  ['stepfun/Step-5-Preview', 65536],
+  ['stepfun/Step-5', 65536],
+  // 2 provider(s), unanimous
+  ['subquadratic/subq-savant-1.4', 4194304],
   // 1 provider(s), unanimous
   ['tencent/hy3-paid', 128000],
   // thinkingmachines
   ['thinkingmachines/inkling', 65536],
-  // 1 provider(s), unanimous
-  ['thinkingmachines/inkling-2-small:free', 131072],
+  // thinkingmachines
+  ['thinkingmachines/inkling-2-mini', 65536],
+  // thinkingmachines
+  ['thinkingmachines/inkling-2-small', 262144],
   // thinkingmachines
   ['thinkingmachines/inkling-small', 65536],
   // xai
@@ -1147,6 +1281,8 @@ export const MODEL_OUTPUT_TOKEN_LIMITS: ReadonlyMap<string, number> = new Map([
   ['zai-org/GLM-5.2', 131072],
   // zai
   ['zai-org/GLM-5.3', 131072],
+  // zai
+  ['zai-org/GLM-5.4', 131072],
 ])
 
 /**
@@ -1194,7 +1330,12 @@ export const DEFAULT_MESSAGES_MAX_TOKENS = 64_000
  * tracks the default view's 96 ids, 58 of them Go. The only removals since
  * 1.49.0 are the two retired stealth previews (Pixel Canary at 1.73.1, Space
  * Bunny Alpha at 1.74.3), Ling 3.0 Flash Sante (2026-10-16), the retired Cat
- * Jam preview (2026-10-20) and the free Laguna S 2.1 row (2026-11-06).
+ * Jam preview (2026-10-20), the free Laguna S 2.1 row (2026-11-06) and the
+ * `stepfun/Step-5-Preview` row (2026-12-03, superseded by its paid GOAT-tier
+ * graduation). The 2026-12-03 check (command-code@1.94.0) adds three rows and
+ * retires one: `amazon/ergo-1.0` at Go (text only), `stepfun/Step-5` and
+ * `zai-org/GLM-5.4` at GOAT (both Vision) — so the map tracks the default
+ * view's 107 ids, 62 of them paid Go plus 2 free.
  * Per-entry tags below name the releases that added or moved each row.
  *
  * The Provider API exposes no plan metadata, so this snapshot is the source of
@@ -1206,7 +1347,7 @@ export const DEFAULT_MESSAGES_MAX_TOKENS = 64_000
  * dsh-commandcode-upstream skill).
  */
 export const KNOWN_PLANS: Readonly<Record<string, string>> = {
-  // --- Go (57 paid + 3 free) ---
+  // --- Go (65 paid + 3 free) ---
   'MiniMaxAI/MiniMax-M2.5': 'go',
   'MiniMaxAI/MiniMax-M2.7': 'go',
   'MiniMaxAI/MiniMax-M3': 'go',
@@ -1259,11 +1400,17 @@ export const KNOWN_PLANS: Readonly<Record<string, string>> = {
   // `?view=client`, and the pricing page's embedded availability grants every
   // tier, the same "all":true shape as its `ling-3.1-flash` sibling).
   'inclusionai/ling-3.1-flash-1019': 'go',
-  // 2026-11-13 (catalog-only sync): the free Inkling 2 Small launch row is Go on
-  // every source — `minimumPlan: "individual-go"` in `?view=client` and
-  // `"all": true` in the pricing page's embedded availability, so it appears on
-  // the go / goat / pro / max plan pages alike.
-  'thinkingmachines/inkling-2-small:free': 'go',
+  // 2026-11-25 (catalog + 1.93.3 artifact sync): Inkling 2 Mini is Go on every
+  // source — `minimumPlan: "individual-go"` in `?view=client`, the artifact's
+  // registry row and `"all": true` in the pricing page's embedded availability.
+  'thinkingmachines/inkling-2-mini': 'go',
+  // 2026-12-04 (catalog-only sync): paid graduation of Inkling 2 Small — Go on
+  // `?view=client` (`minimumPlan: "individual-go"`) and the pricing page
+  // (`minPlanName: "Go"`). Absent from CLI 1.94.0.
+  'thinkingmachines/inkling-2-small': 'go',
+  // `thinkingmachines/inkling-2-small:free` left this map on 2026-11-25 with
+  // the rest of the picker-facing tables: hidden in `?view=client` and gone
+  // from the pricing/models/plan pages. Its ZDR verdict is unchanged.
   // `stealth/crouton-alpha` (Go on every source) left this map on 2026-11-13
   // with the rest of the picker-facing tables: the row is `hidden` in
   // `?view=client` and gone from the go / goat / pro / max plan pages.
@@ -1289,6 +1436,9 @@ export const KNOWN_PLANS: Readonly<Record<string, string>> = {
   // tier true in the pricing page's embedded availability. The `:free` twin left
   // this map on 2026-10-23 (promo lapsed, row hidden).
   'minimax/minimax-m3.1-flash': 'go',
+  // 2026-12-04 (catalog-only sync): `minimumPlan: "individual-go"` in
+  // `?view=client` and Go on the pricing page. Absent from CLI 1.94.0.
+  'minimax/minimax-m4': 'go',
 
   'moonshotai/Kimi-K2.5': 'go',
   'moonshotai/Kimi-K2.6': 'go',
@@ -1324,11 +1474,23 @@ export const KNOWN_PLANS: Readonly<Record<string, string>> = {
   // path the other free previews took. At this check the default view carries
   // 97 ids and `?view=client` 112 (fifteen hidden): +Claude Fable 5.2,
   // +Muse Ember, -Beam 1.0 (Free).
+  // 2026-12-04 (catalog-only sync): Reflection's free Beam 1.0 Contributor row
+  // is Go on `?view=client` (`minimumPlan: "individual-go"`) and the pricing
+  // page (`minPlanName: "Go"`). Absent from CLI 1.94.0.
+  'reflection/beam-contributor:free': 'go',
   'stepfun/Step-3.5-Flash': 'go',
   'stepfun/Step-3.7-Flash': 'go',
-  // command-code@1.60.0; every tier, and listed by the Go/GOAT/Pro/Max plan
-  // pages alike — the superset chain this map encodes.
-  'stepfun/Step-5-Preview': 'go',
+  // command-code@1.60.0 shipped the Step-5 Preview with every tier, and all four
+  // plan pages listed it. The 2026-12-03 check retires it from this map: the
+  // catalog flips the row `hidden`, it leaves the default view, and the pricing
+  // page, the models docs page and every plan page stop serving it. This map
+  // tracks the DEFAULT view, so the row goes; `KNOWN_NON_ZDR_MODELS` keeps the id
+  // because both sources still serve its `zdr:false` verdict. Its paid
+  // graduation `stepfun/Step-5` starts one tier higher (GOAT), unlike the Go-tier
+  // Preview it replaces — checked against `minimumPlan` in `?view=client`, the
+  // pricing page's embedded `availability` and the GOAT plan page, all three of
+  // which agree.
+  'stepfun/Step-5': 'goat',
   // `stealth/cat-jam:free` left this map on 2026-10-20 with the rest of the
   // model tables: both catalog views, the pricing page and the models docs page
   // stopped serving it. The 1.86.1 artifact dropped it from its ZDR exclusion
@@ -1350,11 +1512,13 @@ export const KNOWN_PLANS: Readonly<Record<string, string>> = {
   // 2026-11-16 (catalog-only sync): same all-tiers availability shape as the
   // other Open Source Go rows; "Go and above" on the official model page.
   'tencent/hy4-flash': 'go',
-  // 2026-11-17 (catalog + 1.89.2 artifact sync): the free Flint row is Go on
-  // every source — `minimumPlan: "individual-go"` in `?view=client` and every
-  // tier true in the pricing page's embedded availability; the model page says
-  // "Available on Go and above".
-  'recursive/flint-v1.0:free': 'go',
+  // 2026-12-04 (catalog-only sync): `recursive/flint-v1.1:free` replaces the
+  // now-hidden `recursive/flint-v1.0:free` — Go on `?view=client` and the
+  // pricing page. `flint-v1.0:free` keeps its ZDR verdict only.
+  'recursive/flint-v1.1:free': 'go',
+  // 2026-12-04 (catalog-only sync): SubQ Savant 1.4 is Go on `?view=client`
+  // (`minimumPlan: "individual-go"`) and the pricing page (`minPlanName: "Go"`).
+  'subquadratic/subq-savant-1.4': 'go',
   'thinkingmachines/inkling': 'go',
   'thinkingmachines/inkling-small': 'go',
   'xai/grok-4.5': 'go',
@@ -1375,7 +1539,12 @@ export const KNOWN_PLANS: Readonly<Record<string, string>> = {
   'zai-org/GLM-5.2': 'go',
   'zai-org/GLM-5.2-Fast': 'go',
   'zai-org/GLM-5.3': 'go',
-  // --- GOAT (11 more) ---
+  // 2026-12-03 (catalog + command-code@1.94.0 artifact sync): `minimumPlan:
+  // "individual-go"` in `?view=client` and in the registry row, and the pricing
+  // page's embedded availability grants every tier — the "all":true shape. Text
+  // only (see `KNOWN_IMAGE_MODELS`), unlike its two launch siblings below.
+  'amazon/ergo-1.0': 'go',
+  // --- GOAT (12 more) ---
   // 2026-11-07 (catalog-only sync): `minimumPlan: "individual-goat"` in
   // `?view=client`, and the pricing page's embedded availability has
   // `individual-go: false`; the go/goat/pro/max plan pages all list the row.
@@ -1401,7 +1570,13 @@ export const KNOWN_PLANS: Readonly<Record<string, string>> = {
   // command-code@1.62.0; GOAT and above, the same split as its Grok 4.7
   // sibling. Its two cheaper V2.6 siblings are Go, above.
   'xiaomi/mimo-v2.6-pro-ultraspeed': 'goat',
-  // --- Pro (16 more) ---
+  // 2026-12-03 (catalog + command-code@1.94.0 artifact sync): `minimumPlan:
+  // "individual-goat"` in `?view=client` and in the registry row;
+  // individual-go is false in the pricing page's embedded availability while
+  // every tier above GOAT is true. Image input and a three-level effort set —
+  // see `KNOWN_IMAGE_MODELS` / `KNOWN_EFFORTS`.
+  'zai-org/GLM-5.4': 'goat',
+  // --- Pro (19 more) ---
   'claude-haiku-4-5-20251001': 'pro',
   'claude-sonnet-4-6': 'pro',
   'claude-sonnet-5': 'pro',
@@ -1412,6 +1587,10 @@ export const KNOWN_PLANS: Readonly<Record<string, string>> = {
   // `?view=client`; the pricing page's embedded availability sets individual-go
   // / go-v1 / goat false and Pro and above true — the same split as Argon.
   'google/gemini-4-carbon': 'pro',
+  // 2026-11-25: `minimumPlan: "individual-pro"` in `?view=client` and the
+  // artifact registry; go / go-v1 / goat false, Pro and above true. The pricing
+  // page still publishes an allowance for Go, which is a credit cap, not access.
+  'google/gemini-4-neon': 'pro',
   'google/gemini-3.1-flash-lite': 'pro',
   'google/gemini-3.5-flash': 'pro',
   'google/gemini-3.5-flash-lite': 'pro',
@@ -1432,7 +1611,7 @@ export const KNOWN_PLANS: Readonly<Record<string, string>> = {
   // goat false and Pro and above true. Absent from the 1.89.3 registry.
   'gpt-6.2-sol': 'pro',
   'meta/muse-spark-1.1': 'pro',
-  // --- Provider (8) ---
+  // --- Provider (10) ---
   // 2026-11-10 (catalog-only sync): the Fable 5.2 flagship is Provider/Max like
   // its siblings — `minimumPlan: "individual-provider"`, while the pricing
   // page's embedded availability sets go / go-v1 / goat / pro / pro-v1 false and
@@ -1637,20 +1816,19 @@ export interface KnownDeal {
 
 export const KNOWN_DEALS: Readonly<Record<string, KnownDeal>> = {
   'MiniMaxAI/MiniMax-M3': { label: '50% off' },
-  // 2026-11-13 (catalog-only sync): `thinkingmachines/inkling-2-small:free` is
-  // the free Inkling 2 Small launch row — the undated kind, 100% off "while the
-  // free tier lasts", up to 200 requests a day, no published end instant, so it
-  // carries no `expiresAt` and is deleted (not lapsed) when the tier ends, like
-  // the Glyph Cluster preview below. The pricing page publishes it at a literal
-  // zero, which `modelPriceTable()` serves from this deal, so it gets no row in
-  // the vendored price table either.
-  'thinkingmachines/inkling-2-small:free': { label: 'FREE', free: true },
-  // 2026-11-17 (catalog + 1.89.2 artifact sync): the free Flint row is 100% off
-  // "while the free tier lasts", capped at 1,000 requests a day, with no
-  // published end instant — the same undated shape as Inkling / Glyph, so it
-  // carries no `expiresAt` and needs no row in the vendored price table (the
-  // pricing page publishes literal zeros, served from this deal).
-  'recursive/flint-v1.0:free': { label: 'FREE', free: true },
+  // `thinkingmachines/inkling-2-small:free` left this map on 2026-11-25: the
+  // row is `hidden` in `?view=client`, left the default catalog view and the
+  // pricing page (its deal list included), the models docs page and all four
+  // plan pages, so there is no deal left to badge. `isFreeModel()` therefore
+  // stops ranking it; the id stays in `KNOWN_NON_ZDR_MODELS` because both
+  // sources still serve its `zdr:false` verdict.
+  // 2026-12-04 (catalog-only sync): `recursive/flint-v1.1:free` replaces the
+  // retired `recursive/flint-v1.0:free`, and `reflection/beam-contributor:free`
+  // launches alongside it — both 100% off "while the free tier lasts", capped
+  // at 1,000 requests a day, with no published end instant and literal $0 on
+  // the pricing page (no vendored price row needed).
+  'recursive/flint-v1.1:free': { label: 'FREE', free: true },
+  'reflection/beam-contributor:free': { label: 'FREE', free: true },
   // `stealth/crouton-alpha` (the 2026-11-04 free stealth preview, 1000 requests
   // a day) left this map on 2026-11-13: the row went `hidden` in
   // `?view=client`, left the default catalog view, and the pricing page (its

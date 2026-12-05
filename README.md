@@ -18,7 +18,7 @@ Unofficial [DeepSeek Harness](https://deepseek-harness.github.io/deepseek-harnes
 
 | | |
 |---|---|
-| Verified engines | dsh `0.2.2-rc.1` through `0.2.2-rc.5`, and `0.2.3-alpha.2` |
+| Verified engines | dsh `0.2.2-rc.1` through `0.2.2-rc.5`, and `0.2.3-alpha.2` through `alpha.3` |
 | Node.js | **`>=24.9`** — raised from 22 in 0.16.0, see [Node.js 24.9 or newer](#nodejs-249-or-newer-is-required) |
 | Install — web | `dsh plugin --profile web add @mars-sea/dsh-commandcode-provider@latest` |
 | Install — terminal | `dsh plugin --profile dsh-tui add @mars-sea/dsh-commandcode-provider@latest` |
@@ -34,8 +34,8 @@ Unofficial [DeepSeek Harness](https://deepseek-harness.github.io/deepseek-harnes
 - **Custom model names** — override a model's display name by catalog id so external tools that match on the name string (peak-hour reminders, cache-pricing plugins) keep working; the model id, request body, pricing and picker order are unchanged.
 - **Multi-account rotation** — an exhausted account hands over to the next one; pin a preferred account or route models to dedicated ones.
 - **Browser sign-in** — run the official authorization flow from the settings page; the approved key lands in the local credential store.
-- **Plans & quota panel** — optional sidebar card with the serving account's plan, 5-hour and weekly windows, balances and reset times. Choose a GOAT-plan model in settings to express Go/GOAT/Pro credits in that model's dollar allowance (independent of the chat model).
-- **Session cost estimate** — published-rate estimates (`≈`) beside the composer token counter, priced per request from durable session history.
+- **Plans & quota panel** — optional sidebar card with the serving account's plan, 5-hour, weekly and monthly quotas, and a peak-pricing countdown. Choose a GOAT-plan model in settings to express Go/GOAT/Pro credits in that model's dollar allowance (independent of the chat model).
+- **Session and turn cost estimates** — published-rate estimates (`≈`) beside the composer token counter and in completed turn footers, priced per request from durable session history.
 - **Model analysis** — tokens, estimated cost, response timing and failures by session or date range. [Scope](docs/模型成本与性能分析.md).
 - **Web search** — the dsh `web_search` tool is served by Command Code (`/alpha/web-search`) with the same key and endpoint as chat.
 - **Zero data retention** — optional ZDR routing (`x-cmd-zdr: 1`), off by default.
@@ -63,7 +63,7 @@ Unofficial [DeepSeek Harness](https://deepseek-harness.github.io/deepseek-harnes
 dsh plugin --profile web add @mars-sea/dsh-commandcode-provider@latest
 ```
 
-Version `0.19.0` admits DSH **`>=0.2.2-rc.1 <0.2.3-0`** and **`>=0.2.3-alpha.2 <0.2.4-0`**. Profiles on previously supported `0.2.1` RC or `0.2.2` alpha versions can keep using plugin `0.18.3`. If your engine is `0.2.3-alpha.1`, update to `0.2.3-alpha.2` first. The six tested versions are recorded in `dsh.compatibility.dshReleases`. [Engine compatibility and verification](docs/agent-reference/engine-compatibility.md)
+The current source admits DSH **`>=0.2.2-rc.1 <0.2.3-0`** and **`>=0.2.3-alpha.2 <0.2.4-0`**. Profiles on previously supported `0.2.1` RC or `0.2.2` alpha versions can use the `0.18.4` maintenance release. If your engine is `0.2.3-alpha.1`, update to `0.2.3-alpha.2` first. The seven tested versions are recorded in `dsh.compatibility.dshReleases`. [Engine compatibility and verification](docs/agent-reference/engine-compatibility.md)
 
 ### Node.js 24.9 or newer is required
 
@@ -76,6 +76,8 @@ The supported DSH release lines require Node.js 24.9 or newer.
 **Older dsh releases** are no longer supported: the last plugin release for dsh 0.1.7 is `0.11.17`, for 0.1.2–0.1.6 it is `0.11.11`, and for the 0.5.0-era line `0.9.1` — all installed by exact version, none maintained.
 
 > **pnpm 11 holds back new releases.** `minimumReleaseAge` defaults to 1440 minutes, so a version published less than a day ago is skipped and `@latest` resolves to the *previous* release — silently, with a success exit code. To install a release from the last 24 hours, name it exactly: `@mars-sea/dsh-commandcode-provider@0.11.15`. This applies to every profile, including the terminal UI below.
+
+> **DSH Desktop 0.2.2-rc.5 (`pnpm 11.28.5`) with other plugins installed.** Older plugin releases (`<=0.19.2`) declared inequality peer ranges (`>=0.2.2-rc.1 <0.2.3-0`), which `pnpm 11.28.5` rewrites without prerelease tags when merging peers with other plugins, failing with `ERR_PNPM_NO_MATCHING_VERSION`. Install a newer release (which uses exact-version peer disjunctions), or as a workaround install with `pnpm@12` in `~/.dsh/profiles/desktop`.
 
 ### Updating
 
@@ -244,6 +246,7 @@ Command Code can serve a request only through upstreams that retain no prompts o
 - **No `stop` sequences** — requests carrying one fail.
 - **Historical reasoning is replayed on both transports** so a tool-calling loop keeps its chain of thought: `/provider/v1/chat/completions` passes it back as `reasoning_content`, `/alpha/generate` carries it as a `reasoning` block inside the rebuilt assistant turn. Only tool calls with a paired tool result are replayed.
 - **Tool parameter schemas are normalized** to the object root the provider requires, so a tool declared without one (a third-party plugin's hand-written schema, an MCP server's `inputSchema`, a generated root `$ref`) no longer fails the turn with `schema must be a JSON Schema of 'type: "object"'`.
+- **Automatic retries apply to the direct `commandcode` route** — bounded retries (including `REASONING_LIMIT`) and per-step budgets are scoped to `provider === 'commandcode'`. Wrapper providers (such as a custom hedging adapter delegating to `commandcode`) must declare their own `providerRetryPolicy()` if they want the same retry coverage.
 - The model catalog is browsable without a key; chat requests need one.
 
 ## Permissions & privacy

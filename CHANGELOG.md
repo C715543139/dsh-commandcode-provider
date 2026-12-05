@@ -4,6 +4,70 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.19.6] - 2026-12-04
+
+### Added
+
+- Sync the model catalog with Command Code's latest online catalog (CLI stays at `command-code@1.94.0`): add `minimax/minimax-m4` (Go, 1M context, image input, 5 effort levels), `thinkingmachines/inkling-2-small` (Go, 1M context, image input, 4 effort levels), `recursive/flint-v1.1:free` (Go, free, automatic reasoning, no ZDR), `reflection/beam-contributor:free` (Go, free, 5 effort levels, no ZDR), and `subquadratic/subq-savant-1.4` (Go, 4M context, image input, 3 effort levels, no ZDR), and retire `recursive/flint-v1.0:free` from the picker while keeping its ZDR verdict. Regenerate vendored model prices (110 rows) and output token ceilings (95 rows).
+
+## [0.19.5] - 2026-12-03
+
+### Added
+
+- Sync the model catalog with `command-code@1.94.0`: add `amazon/ergo-1.0` (Go, text only), `stepfun/Step-5` and `zai-org/GLM-5.4` (both GOAT with image input), list `stepfun/Step-5` as having no ZDR-capable upstream, and retire the now-hidden `stepfun/Step-5-Preview` from the picker while keeping its ZDR verdict.
+
+### Fixed
+
+- Move the model dropdown's search box into the menu panel (the primitive's own `search` contract) instead of the trigger area: the panel is measured from the anchor, so the input mounted after opening ended up underneath it — typed text never appeared and could not be cleared afterwards. The field now also has a clear button, an empty-state row, and resets itself once a model is picked.
+- Make the custom display range's select-all / deselect-all batch actions reach the deselected end: "Deselect all" (and inverting a full selection) used to commit an empty allowlist, which *means* show-all — the checkboxes re-checked on the spot, the card fell back to "show all", and an already narrowed range silently widened to everything. "Nothing visible" is now staged as its own state and saved as an empty allowlist plus `modelVisibility` false for every catalog model, the same shape the terminal page writes.
+- Pin `inclusionai/ling-3.1-flash-1019` at 262144 output tokens in `MANUAL_CEILINGS` and fix the generator's manual branch, which wrote `undefined` for a hand-recorded ceiling.
+
+## [0.19.4] - 2026-12-03
+
+### Added
+
+- Support one-click per-tier group toggles (with tri-state checkboxes and selected counts) plus Select All / Deselect All / Invert batch actions (scoped to current search results when filtering) in the web settings page model multi-select dropdown (#141).
+
+### Fixed
+
+- Restore `/provider/v1/messages` routing under default `auto` protocol for dual-endpoint models (such as `deepseek/deepseek-v4.1-flash`) so prompt caching works instead of falling back to 0% cache hits, while honouring explicit `protocol: 'openai'` overrides for dual-endpoint models and keeping Messages-only models pinned to `/messages` (#142).
+- Detect raw DeepSeek DSML tool-call markup leaking into plain assistant text on tool-bearing turns with no structured `tool_use` block (outside Markdown code blocks and inline code) and reject the turn with retryable `EMPTY_RESPONSE` so DSH retries cleanly without polluting session history (#139, #142).
+- Refresh existing injected plugin `<style>` tags in `injectCss()` on client reload/update so newly added settings styles take effect without requiring a hard refresh (#141).
+
+## [0.19.3] - 2026-12-01
+
+### Added
+
+- Sync the model catalog with `command-code@1.93.5`: add `google/gemini-4-neon` and `thinkingmachines/inkling-2-mini`, update ZDR coverage for `z-ai/glm-5.3-flashx`, and retire `thinkingmachines/inkling-2-small:free`.
+- Redesign the sidebar quota card and add an in-panel plugin upgrade flow that survives client module reload.
+- Add streaming reasoning repetition-loop early-stop detection: abort degenerate reasoning-only loops early with `REASONING_LIMIT` so DSH retries immediately instead of burning the full 65,536-token cutoff (#137).
+
+### Fixed
+
+- Route models that advertise both `/chat/completions` and `/messages` (such as `deepseek/deepseek-v4.1-flash`, `deepseek/deepseek-v4-flash`, `moonshotai/Kimi-K3`, and `z-ai/glm-5.3-flash`) to Chat Completions instead of the Anthropic Messages translation layer, preventing DSML tool-call markup from leaking as plain text (#139, #140).
+- Declare `@deepseek-ai/dsh-*` `peerDependencies` as an exact-version disjunction of verified releases while keeping `engines.dsh` as a channel range, avoiding `pnpm 11.28.5` (DSH Desktop `0.2.2-rc.5`) stripping prerelease tags in non-empty profiles (#138).
+- Strip UTF-16 surrogate-range `pattern` regexes from tool parameter schemas on all transports and inline non-root local `$ref` pointers for Google/Gemini models.
+- Verify HTTP 401 rejections against `/alpha/whoami` before permanently marking an account key invalid, downgrading transient 401s on live keys to single-turn rotation.
+
+## [0.19.2] - 2026-11-30
+
+### Fixed
+
+- Bound retries when Command Code ends a reasoning-only response early. These failures share the existing three-retry budget, and the budget is checked before DSH schedules backoff (#137).
+
+## [0.19.1] - 2026-11-29
+
+### Added
+
+- Show the estimated cost of each Command Code turn based on request usage and cache reads (#131).
+- Show monthly usage and the peak/off-peak countdown on the sidebar quota card (#134).
+
+### Fixed
+
+- Accept the Cordis, Schemastery, and React peers provided by DSH 0.2.3-alpha.3.
+- Use the reasoning effort supported by the selected protocol for each request, including session titles (#133, #135).
+- Use DSH's retry backoff for transport failures (#136).
+
 ## [0.19.0] - 2026-11-22
 
 ### Changed

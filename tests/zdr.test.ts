@@ -17,7 +17,7 @@ import {
   supportsZeroDataRetention,
 } from '../src/capabilities.ts'
 
-test('the ZDR exception list is the live catalog zdr verdict (command-code@1.89.3)', () => {
+test('the ZDR exception list is the live catalog zdr verdict (command-code@1.94.0)', () => {
   // command-code@1.82.4 moved the authority for this verdict out of the CLI
   // artifact: `knownModelSupportsZdr` no longer negates a bundled Set, it reads
   // `resolveKnownCatalogModel({model,catalog})?.zdr ?? false`. So this list is
@@ -128,15 +128,28 @@ test('the ZDR exception list is the live catalog zdr verdict (command-code@1.89.
     'minimax/minimax-m3-free',
     'poolside/laguna-s-2.1-free',
     'recursive/flint-v1.0:free',
+    // 2026-12-04 (catalog-only sync) takes the set 21 -> 24: `?view=client`
+    // serves `zdr:false` for Flint 1.1 (which replaces v1.0 in the picker; v1.0
+    // stays because retirement is not coverage evidence), Beam 1.0 Contributor
+    // and SubQ Savant 1.4. All three are absent from the 1.94.0 artifact.
+    'recursive/flint-v1.1:free',
+    'reflection/beam-contributor:free',
     'reflection/beam:free',
     'sakana/fugu-ultra',
     'stealth/crouton-alpha',
     'stealth/glyph-cluster:free',
     'stepfun/Step-3.7-Flash',
+    // 2026-12-03 (command-code@1.94.0 sync) takes the set 20 -> 21: the paid
+    // `stepfun/Step-5` graduation serves `zdr:false` in `?view=client`, and the
+    // retired Preview beside it keeps its entry because retirement is not
+    // coverage evidence.
+    'stepfun/Step-5',
     'stepfun/Step-5-Preview',
+    'subquadratic/subq-savant-1.4',
     'thinkingmachines/inkling-2-small:free',
     'xiaomi/mimo-v2.6-pro-ultraspeed',
-    'z-ai/glm-5.3-flashx',
+    // 2026-11-25: `z-ai/glm-5.3-flashx` LEFT the set — the catalog serves
+    // `zdr:true` and the 1.93.3 artifact dropped it from its negated set.
   ])
 })
 
@@ -182,6 +195,10 @@ test('supportsZeroDataRetention answers false for every listed model and true ot
     'tencent/hy4',
     'tencent/hy4-flash',
     'tencent/hy4-preview',
+    // 2026-11-25: the catalog and the 1.93.3 artifact agree on coverage.
+    'z-ai/glm-5.3-flashx',
+    'google/gemini-4-neon',
+    'thinkingmachines/inkling-2-mini',
     'MiniMaxAI/MiniMax-M2.5',
     'a-model-from-the-future',
   ]) {

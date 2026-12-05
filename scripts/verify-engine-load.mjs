@@ -1001,8 +1001,11 @@ async function checkCostProjection(staged, engineModules) {
     assert.equal(group.tokens.uncachedInputTokens, 100)
     assert.equal(group.tokens.outputTokens, 7)
     assert.equal(group.tokens.cacheReadTokens, 40)
+    const turns = registry.snapshot(session, ['commandCodeTurnCost']).values.commandCodeTurnCost
+    assert.deepEqual(Object.keys(turns ?? {}), ['1'], '真实注册表应发布已结束轮次的费用估算')
+    assert.ok(Number.isFinite(turns[1]) && turns[1] > 0, '失败尝试消耗的词元也应计入该轮')
     release()
-    process.stdout.write('费用投影已在真实会话投影注册表上注册，并折叠出预期的计费分组（无账号网络请求）\n')
+    process.stdout.write('会话与按轮费用投影已在真实注册表上验证（无账号网络请求）\n')
   } catch (error) { fail(`费用投影契约：${error.message}`) }
   finally { globalThis.fetch = savedFetch; await ctx.fiber.dispose() }
 }
@@ -1144,6 +1147,99 @@ async function checkStreamSettlement(staged, engineModules) {
     }
   }
   if (verified) process.stdout.write('真实宿主已验证三协议唯一终态、截断、取消、尾部失败、失败工具快照与用量（22 个场景）\n')
+}
+
+/** 通过真实对话循环和官方重试器验证推理截断的恢复与上限。 */
+async function checkReasoningRetry(staged, engineModules) {
+  if (staged === undefined) return
+  const require = createRequire(join(dirname(engineModules), 'reasoning-retry-probe.cjs'))
+  const load = (name) => import(pathToFileURL(require.resolve(`${SCOPE}/${name}`)).href)
+  const ctxModules = await Promise.all([
+    load('cordis'), load('dsh-llm'), load('dsh-session'), load('dsh-session-projection'),
+    load('dsh-system-prompt'), load('dsh-tools'), load('dsh-agent'), load('dsh-agent-loop'), load('dsh-llm-retry'),
+    import(pathToFileURL(join(staged, 'lib', 'index.js')).href),
+  ])
+  const [{ Context }, llm, sessions, projections, prompt, tools, agents, loop, retry, plugin] = ctxModules
+  const ctx = new Context(), savedFetch = globalThis.fetch
+  const model = 'deepseek/deepseek-v4.1-flash'
+  const apiBase = 'https://engine-reasoning-retry.invalid'
+  const scenarios = [
+    { name: 'recover', maxTokens: 131072, requests: 2, retries: 1 },
+    { name: 'exhausted', maxTokens: 131072, requests: 4, retries: 3 },
+    { name: 'output-budget', maxTokens: 65536, requests: 1, retries: 0 },
+  ]
+  const completion = (events) => new Response(
+    [...events.map(event => `data: ${JSON.stringify(event)}`), 'data: [DONE]', ''].join('\n\n'),
+  )
+  try {
+    await ctx.plugin(projections.default)
+    await ctx.plugin(sessions.default)
+    await ctx.plugin(agents.default)
+    await ctx.plugin(llm.LlmRuntime)
+    await ctx.plugin(prompt.default, { personaPrefix: '' })
+    await ctx.plugin(tools.default)
+    await ctx.plugin(await load(typeof ctx.tools.setExecutor === 'function'
+      ? 'dsh-tool-executor-native' : 'dsh-tool-registry-native'))
+    await ctx.plugin(loop.default, {})
+    // The host can activate its retry executor before the provider bundle.
+    await ctx.plugin(retry)
+    await ctx.plugin({ inject: plugin.inject, apply(c) { plugin.apply(c, {
+      apiBase, apiKey: 'fixture', apiKeyEnv: 'COMMANDCODE_ENGINE_RETRY_TEST_KEY',
+      modelsCachePath: '',
+    }) } })
+
+    for (const scenario of scenarios) {
+      const requests = []
+      globalThis.fetch = async (input, init) => {
+        if (String(input) === `${apiBase}/provider/v1/models`) return Response.json({ data: [
+          { id: model, name: 'DeepSeek', context_length: 1000000, supported_endpoints: ['/chat/completions'] },
+        ] })
+        assert.equal(String(input), `${apiBase}/provider/v1/chat/completions`, 'unexpected network request')
+        const { model: wireModel, max_tokens, reasoning_effort } = JSON.parse(init.body)
+        requests.push({ model: wireModel, max_tokens, reasoning_effort })
+        // An extra request gets a clean stop so a missing cap fails quickly.
+        if (requests.length > scenario.requests || (scenario.name === 'recover' && requests.length === 2)) {
+          return completion([{ choices: [{ delta: { content: 'recovered' }, finish_reason: 'stop' }] }])
+        }
+        return completion([
+          { choices: [{ delta: { reasoning_content: 'still thinking' }, finish_reason: 'length' }] },
+          { choices: [], usage: { prompt_tokens: 854, completion_tokens: 65536, completion_tokens_details: { reasoning_tokens: 65536 } } },
+        ])
+      }
+      const { agent } = await ctx.agents.create({
+        sessionId: `commandcode-reasoning-${scenario.name}`,
+        agentOptions: { provider: 'commandcode', model, reasoningEffort: 'high', maxTokens: scenario.maxTokens },
+      })
+      agent.followup(llm.createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] }))
+      await agent.whenIdle()
+      assert.deepEqual(requests, Array.from({ length: scenario.requests }, () => ({
+        model, max_tokens: scenario.maxTokens, reasoning_effort: 'high',
+      })), scenario.name)
+
+      const events = agent.session.snapshotEvents()
+      const expectedRetries = Array.from({ length: scenario.retries }, (_, index) => [1, 1, index + 1])
+      for (const type of ['llm/retry', 'llm/retry-started']) {
+        const matching = events.filter(event => event.type === type)
+        assert.deepEqual(matching.map(({ data }) => [data.turn, data.step, data.retry]), expectedRetries, `${scenario.name}: ${type}`)
+        if (type === 'llm/retry') assert.ok(matching.every(({ data }) => data.failure.code === 'REASONING_LIMIT'))
+      }
+      assert.equal(events.filter(event => event.type === 'step/start').length, 1, scenario.name)
+      const reason = events.find(event => event.type === 'turn/end')?.data.reason
+      if (scenario.name === 'recover') {
+        assert.equal(reason?.kind, 'completed')
+        assert.deepEqual(agent.session.deriveMessages().at(-1)?.content, [{ type: 'text', text: 'recovered' }])
+      } else if (scenario.name === 'exhausted') {
+        assert.equal(reason?.kind, 'error')
+        assert.match(reason.error.message, /3.*REASONING_LIMIT/)
+        assert.match(reason.error.message, /reasoningTokens=65536/)
+      } else {
+        assert.equal(reason?.kind, 'error')
+        assert.equal(reason.error.code, 'OUTPUT_TOKEN_LIMIT')
+      }
+    }
+    process.stdout.write('真实对话循环已验证推理截断恢复、三次重试上限与显式输出预算（合成响应）\n')
+  } catch (error) { fail(`推理截断宿主重试：${error.stack ?? error.message}`) }
+  finally { globalThis.fetch = savedFetch; await ctx.fiber.dispose() }
 }
 
 /** 经真实宿主验证整数窗口及其默认预算，避免只有适配器元数据断言通过。 */
@@ -1334,6 +1430,7 @@ async function checkGatewayRequestFacts(staged, engineModules) {
     await rotating
     assert.deepEqual(calls.slice(beforeRotation), [
       { url: `${d}/provider/v1/chat/completions`, key: 'Bearer synthetic-extra' },
+      { url: `${d}/alpha/whoami`, key: 'Bearer synthetic-extra' },
       { url: `${d}/provider/v1/chat/completions`, key: 'Bearer synthetic-default' },
     ], '真实轮换回调必须沿用原连接及账号定义')
     await generate()
@@ -1376,6 +1473,7 @@ async function verify(options) {
     await checkCostProjection(staged, engine.modules)
     await checkSessionTitle(staged, engine.modules)
     await checkStreamSettlement(staged, engine.modules)
+    await checkReasoningRetry(staged, engine.modules)
     await checkContextWindowBudget(staged, engine.modules)
     await checkGatewayRequestFacts(staged, engine.modules)
     const policy = await checkImagePolicy(engine.modules)

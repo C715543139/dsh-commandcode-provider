@@ -55,7 +55,7 @@ declare const DEFAULT_MAX_OUTPUT_TOKENS = 131072;
 type GenerateOptions$1 = Omit<GenerateOptions, 'purpose'> & {
   purpose?: string;
 };
-declare const COMMAND_CODE_CLI_VERSION = "1.89.3";
+declare const COMMAND_CODE_CLI_VERSION = "1.94.0";
 declare const DEFAULT_API_BASE = "https://api.commandcode.ai";
 /**
  * The output budget this bundle asks for, and the ceiling it will never exceed.
@@ -132,6 +132,14 @@ interface CommandCodeConnectionOptions {
    * model cannot inspect the old pixels again without a fresh tool/user image.
    */
   offloadSeenImagesForCache?: boolean;
+  /**
+   * Effort level session-title auxiliary calls ask for (default `off`; issue
+   * #88). `low` exists because the Messages wire has no `off`, and `inherit`
+   * hands the decision back to the caller. The level is still subject to
+   * {@link effortOnWire}, so a policy the route cannot express degrades to
+   * "omit the field" rather than to an invalid body.
+   */
+  titleEffort?: SessionTitleEffort;
   /**
    * Whether the picker hides models above the account's subscription tier
    * (default true). The filter fails open: unknown plan, billing-endpoint
@@ -392,6 +400,16 @@ interface CommandCodeUsageReport {
    */
   blocked?: UsageBlockReason;
 }
+/**
+ * Effort level the session-title auxiliary call asks for.
+ *
+ * `off` (default) keeps #88's contract: 64 output tokens cannot survive a
+ * thinking stage, so a model that publishes `off` is asked to skip it.
+ * `low` asks for the cheapest level that every transport accepts (the Messages
+ * wire has no `off`), at the cost of some thinking tokens. `inherit` leaves the
+ * decision to the caller.
+ */
+type SessionTitleEffort = 'off' | 'low' | 'inherit';
 declare class CommandCodeAdapter<C extends CommandCodeConnectionOptions = CommandCodeConnectionOptions> extends LlmAdapter {
   private readonly deps;
   private readonly gatewayFacts;
@@ -466,8 +484,8 @@ declare class CommandCodeAdapter<C extends CommandCodeConnectionOptions = Comman
   /**
    * The official executor owns backoff and provider reset waits. Its high
    * route-wide cap lets a confirmed `RATE_LIMIT` window recover in-session;
-   * our request-error listener limits `SERVER`/`TIMEOUT`/`EMPTY_RESPONSE`/
-   * `THROTTLED` to three retries and `TRANSPORT` to its separate budget.
+   * our request-error listeners limit `SERVER`/`TIMEOUT`/`EMPTY_RESPONSE`/
+   * `REASONING_LIMIT`/`THROTTLED` to three retries and `TRANSPORT` to its separate budget.
    * Waits double from 500 ms and cap at 15 minutes (±10% jitter). Permanent failures
    * (an invalid key's `INVALID_CREDENTIAL`, `UNSUPPORTED_CONTENT`, plan
    * rejections) are absent from the whitelist and surface immediately instead
@@ -629,6 +647,11 @@ declare class CommandCodeAdapter<C extends CommandCodeConnectionOptions = Comman
    */
   private accountJsonGet;
   /**
+   * 401 二次核实：在把账户永久标为 `invalid-credential` 之前直连查一次 `/alpha/whoami`（不走共享缓存）。
+   * 仅当 whoami 明确返回 2xx 时判定密钥仍然有效，避免偶发网关 401 误伤正常账号。
+   */
+  private isAccountKeyAlive;
+  /**
    * The billing facts behind the picker's plan filter, mirroring the CLI's
    * `createBilling` flow: whoami yields the org id, then the subscriptions
    * and credits endpoints answer in parallel. The plan id is honored only
@@ -644,13 +667,28 @@ declare class CommandCodeAdapter<C extends CommandCodeConnectionOptions = Comman
   private cachedProtocol;
   private rememberProtocol;
   /**
-   * True when the catalog routes `model` to `/provider/v1/messages`.
+   * True when the catalog serves `model` ONLY through `/provider/v1/messages`.
    *
-   * The catalog's own `supported_endpoints` is authoritative (it is what
-   * upstream publishes per model); `requiresMessagesEndpoint()` — the
-   * `claude-*` prefix rule — is the fallback for a catalog entry that carries
-   * no route list, which is the shape every pre-1.55 cache file has.
+   * The catalog's `supported_endpoints` is authoritative (it is what upstream
+   * publishes per model); `requiresMessagesEndpoint()` — the `claude-*` prefix
+   * rule — is the fallback for a catalog entry that carries no route list,
+   * which is the shape every pre-1.55 cache file has.
+   *
+   * Models whose catalog entry lists `/messages` WITHOUT `/chat/completions`
+   * are Messages-only (the Claude family): Chat Completions refuses them with
+   * HTTP 400, so they take `/provider/v1/messages` even when `protocol: 'openai'`
+   * is requested.
+   *
+   * Models that advertise BOTH `/messages` and `/chat/completions` (e.g.
+   * `deepseek/deepseek-v4.1-flash`) still prefer `/provider/v1/messages` under
+   * `auto` routing because `/provider/v1/chat/completions` does not populate or
+   * report prompt cache hits for them (0% hit rate vs ~98.5% on `/messages`,
+   * ~14x cost — issue #142). Rare DSML tool-call leaks on the Messages layer
+   * (#139) are instead caught and rejected for retry at the stream boundary in
+   * `src/stream-response.ts`, while an explicit `protocol: 'openai'` preference
+   * is still honoured for dual-endpoint models.
    */
+  private isMessagesOnly;
   private routesToMessages;
   /**
    * Choose the initial protocol for one request.
@@ -1306,7 +1344,12 @@ declare const KNOWN_THINKING_MODELS: ReadonlySet<string>;
  * tracks the default view's 96 ids, 58 of them Go. The only removals since
  * 1.49.0 are the two retired stealth previews (Pixel Canary at 1.73.1, Space
  * Bunny Alpha at 1.74.3), Ling 3.0 Flash Sante (2026-10-16), the retired Cat
- * Jam preview (2026-10-20) and the free Laguna S 2.1 row (2026-11-06).
+ * Jam preview (2026-10-20), the free Laguna S 2.1 row (2026-11-06) and the
+ * `stepfun/Step-5-Preview` row (2026-12-03, superseded by its paid GOAT-tier
+ * graduation). The 2026-12-03 check (command-code@1.94.0) adds three rows and
+ * retires one: `amazon/ergo-1.0` at Go (text only), `stepfun/Step-5` and
+ * `zai-org/GLM-5.4` at GOAT (both Vision) — so the map tracks the default
+ * view's 107 ids, 62 of them paid Go plus 2 free.
  * Per-entry tags below name the releases that added or moved each row.
  *
  * The Provider API exposes no plan metadata, so this snapshot is the source of
@@ -2532,6 +2575,18 @@ interface Config {
    * 宿主显式传入的每次调用预算（如会话标题的 64）优先于此设置。
    */
   maxOutputTokens?: number;
+  /**
+   * Effort level session-title auxiliary calls ask for. `off` (default) keeps
+   * issue #88's contract: a 64-token title budget cannot survive a thinking
+   * stage, so a model that publishes `off` is asked to skip it. `low` asks for
+   * the cheapest level every transport accepts — the Messages wire has no
+   * `off`, and a body carrying it is refused with HTTP 400 `invalid_request`
+   * (measured 2026-11-25 on `deepseek/deepseek-v4.1-flash`, which the catalog
+   * now serves through `/provider/v1/messages`). `inherit` leaves the decision
+   * to the caller. Whatever the policy asks for is still gated per wire, so an
+   * inexpressible level omits the field instead of producing an invalid body.
+   */
+  titleEffort?: SessionTitleEffort;
   /**
    * Extra accounts for multi-account rotation. The top-level
    * `apiKey`/`apiKeyEnv` (plus the CLI auth file) always form the first

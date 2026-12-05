@@ -26,7 +26,8 @@ export const PAGE_CSS = `
  * padding on this section does NOT move a sticky box past the scrollport. */
 .cc-section{max-width:720px;margin-bottom:-24px;color:var(--dsw-alias-label-primary);flex-direction:column;gap:14px;display:flex;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;--cc-ease-out:cubic-bezier(.23,1,.32,1)}
 .cc-header{padding-top:2px;display:flex}
-.cc-titleRow{flex:1;justify-content:space-between;align-items:center;gap:8px;display:flex}
+.cc-titleRow{flex:1;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;display:flex}
+.cc-pluginActions{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
 .cc-title{margin:0;color:var(--dsw-alias-label-primary);font-size:16px;font-weight:500;line-height:24px;letter-spacing:-.01em}
 .cc-versionLink{text-decoration:none;display:inline-flex}
 .cc-spacer{flex:1}
@@ -93,12 +94,17 @@ export const PAGE_CSS = `
 .cc-selector:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}
 .cc-selectorText{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-variant-numeric:tabular-nums}
 .cc-selectorChevron{flex:none;color:var(--dsw-alias-label-tertiary)}
-.cc-modelSearch{width:100%}
 .cc-checkRow{align-items:center;gap:8px;min-width:0;display:inline-flex}
 .cc-checkRow:hover{cursor:pointer}
 .cc-check{box-sizing:border-box;appearance:none;flex-shrink:0;width:15px;height:15px;margin:0;border:1px solid var(--dsw-alias-border-l3);border-radius:4px;background:0 0;position:relative}
 .cc-check:checked{background:var(--dsw-alias-brand-primary);border-color:var(--dsw-alias-brand-primary)}
 .cc-check:checked::after{content:'';position:absolute;top:2px;left:4.5px;width:3px;height:7px;border:solid var(--dsw-alias-label-primary-foreground,#fff);border-width:0 1.5px 1.5px 0;transform:rotate(45deg)}
+.cc-check[data-indeterminate='true']{background:var(--dsw-alias-brand-primary);border-color:var(--dsw-alias-brand-primary)}
+.cc-check[data-indeterminate='true']::after{content:'';position:absolute;top:6px;left:3px;width:7px;height:1.5px;background:var(--dsw-alias-label-primary-foreground,#fff);border:0;transform:none}
+.cc-groupToggleRow{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;min-width:0;font-size:12px;font-weight:600;color:var(--dsw-alias-label-secondary);white-space:nowrap}
+.cc-groupToggleMain{display:inline-flex;align-items:center;gap:8px;min-width:0}
+.cc-groupToggleMeta{display:inline-flex;align-items:center;gap:8px;margin-left:auto;flex-shrink:0;font-size:11px;font-weight:500;font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-tertiary)}
+.cc-batchAction{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:500;color:var(--dsw-alias-label-secondary)}
 .cc-checkName{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 /* Sub-blocks inside one group (2026-11-15 layout pass): the group body itself
  * stays flush, so a block that starts a new sub-topic carries one 24px lift —

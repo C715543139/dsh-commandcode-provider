@@ -17,13 +17,13 @@
  * @module dsh-commandcode-provider/client/panel-view
  */
 
-import { Component, useEffect, useState, type ReactNode } from 'react'
+import { Component, useEffect, useId, useState, type ReactNode } from 'react'
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { Translate } from '@deepseek-ai/dsh-client-ui-slots'
 import type { SnapshotStore } from './snapshot-store.ts'
 import type { UsagePageState } from './usage.ts'
 import type { SettingsPageState } from './settings.ts'
-import { buildPanelView } from './panel.ts'
+import { buildPanelView, footerPricingPeriod } from './panel.ts'
 import type { PanelAccountView, PanelView, PanelWindowView } from './panel.ts'
 import { panelTextEN } from './panel-copy.ts'
 import type { PanelKey } from './panel-copy.ts'
@@ -35,6 +35,8 @@ import './panel-slots.ts'
 import { AnalyticsView } from './analytics-view.tsx'
 import type { AnalyticsState } from './analytics.ts'
 import type { AnalyticsQuery } from '../analytics-wire.ts'
+import type { CommandCodePriceTable } from '../usage-wire.ts'
+import type { SessionCostPricesState } from './prices.ts'
 
 /**
  * Owner share of the sidebar-foot action hole: the shell renders the foot area
@@ -64,6 +66,7 @@ export interface PanelInjected {
   hooks: {
     commandCodeUsage: SnapshotStore<UsagePageState>
     commandCodeSettings: SnapshotStore<SettingsPageState>
+    commandCodePrices: SnapshotStore<SessionCostPricesState>
     commandCodeAnalytics?: SnapshotStore<AnalyticsState>
     commandCodePanelMode?: SnapshotStore<'quota' | 'analysis'>
   }
@@ -115,7 +118,9 @@ export interface PanelComponentProps {
 }
 
 /** Props of the sidebar footer card: the panel face plus the shell's fold state. */
-export interface CommandCodeFooterEntryProps extends PanelComponentProps, SidebarFooterActionOwnerProps {}
+export interface CommandCodeFooterEntryProps extends PanelComponentProps, SidebarFooterActionOwnerProps {
+  useCommandCodePrices<T>(selector: (state: SessionCostPricesState) => T): T
+}
 
 /** The panel's view, recomputed from both seats on every notification. */
 function usePanelView(props: PanelComponentProps): PanelView {
@@ -141,28 +146,50 @@ function usePanelView(props: PanelComponentProps): PanelView {
  * and the dashboard header: a faint track plus an arc whose sweep is the
  * consumption, drawn from 12 o'clock. Circumference 2πr = 45.55 at r = 7.25.
  */
-function Ring({ percent, warn, size }: { percent: number; warn: boolean; size: number }) {
+function Ring({ percent, warn, caution = false, dashed = false, size }: {
+  percent: number
+  warn: boolean
+  caution?: boolean
+  dashed?: boolean
+  size: number
+}) {
   const clamped = Math.min(100, Math.max(0, percent))
   const circumference = 45.55
   // Rounded to three decimals: the raw product lands on floats like
   // 34.162499999999994, which is a needless DOM diff churn.
   const dashoffset = Math.round(circumference * (1 - clamped / 100) * 1000) / 1000
+  const stroke = warn
+    ? 'var(--dsw-alias-state-error-primary)'
+    : caution
+      ? 'var(--dsw-alias-state-warn-primary, var(--dsw-alias-brand-primary))'
+      : 'currentColor'
   return (
     <span className="ccp-glyph" aria-hidden="true">
       <svg viewBox="0 0 20 20" width={size} height={size} focusable="false">
-        <circle cx="10" cy="10" r="7.25" fill="none" stroke="currentColor" strokeWidth="1.5" opacity="0.4" />
         <circle
           cx="10"
           cy="10"
           r="7.25"
           fill="none"
-          stroke={warn ? 'var(--dsw-alias-state-error-primary)' : 'currentColor'}
-          strokeWidth="2.5"
-          strokeLinecap="round"
-          strokeDasharray={String(circumference)}
-          strokeDashoffset={String(dashoffset)}
-          transform="rotate(-90 10 10)"
+          stroke="currentColor"
+          strokeWidth={dashed ? '1.8' : '2'}
+          strokeDasharray={dashed ? '3 3' : undefined}
+          opacity={dashed ? '0.3' : '0.16'}
         />
+        {!dashed && clamped > 0 ? (
+          <circle
+            cx="10"
+            cy="10"
+            r="7.25"
+            fill="none"
+            stroke={stroke}
+            strokeWidth="2.25"
+            strokeLinecap="round"
+            strokeDasharray={String(circumference)}
+            strokeDashoffset={String(dashoffset)}
+            transform="rotate(-90 10 10)"
+          />
+        ) : null}
       </svg>
     </span>
   )
@@ -474,6 +501,35 @@ function CommandCodePanelContent(props: PanelComponentProps) {
   )
 }
 
+const CAUTION_THRESHOLD = 80
+
+function useFooterPricing(windows: CommandCodePriceTable['peakHours'] | undefined, active: boolean, t: Translate<PanelKey>) {
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    if (!active || windows === undefined || windows.length === 0) return undefined
+    let timer: ReturnType<typeof setTimeout>
+    const tick = () => {
+      const time = Date.now()
+      setNow(time)
+      timer = setTimeout(tick, 60_000 - time % 60_000)
+    }
+    tick()
+    return () => clearTimeout(timer)
+  }, [active, windows])
+
+  if (!active || windows === undefined || windows.length === 0) return undefined
+  const period = footerPricingPeriod(windows, now)
+  if (period === undefined) return undefined
+  const rate = t(period.peak ? 'pricingPeak' : 'pricingOffPeak')
+  const nextRate = t(period.peak ? 'pricingOffPeak' : 'pricingPeak')
+  const time = new Date(period.switchesAt).toLocaleString(undefined, { weekday: 'short', hour: '2-digit', minute: '2-digit' })
+  const hours = Math.floor(period.minutesLeft / 60)
+  const minutes = period.minutesLeft % 60
+  const duration = hours > 0 ? t('pricingHoursMinutes', { hours, minutes }) : t('pricingMinutes', { minutes })
+  const switchText = t('pricingSwitch', { rate: nextRate, time, duration })
+  return { peak: period.peak, rate, switchText }
+}
+
 /**
  * The sidebar footer card, registered into `sidebar.footer.action` — the list
  * the shell renders in the foot area directly ABOVE the Settings seat, so the
@@ -481,11 +537,9 @@ function CommandCodePanelContent(props: PanelComponentProps) {
  * icon at the top of the column.
  *
  * The shell wraps nothing here, so this component owns the surface: the button,
- * its chrome and its accessible name. Expanded, it draws the title row and one
- * block per quota window (5-hour, then weekly) — the window's own spend and
- * limit, its percentage and its bar — and nothing else, because those two
- * windows are the figures an account runs into, so the period total stays in the
- * tooltip. In the 56px rail it collapses to a 36px icon button carrying the ring,
+ * its chrome and its accessible name. Expanded, it draws the known quota
+ * windows followed by the current pricing interval. In the 56px rail it
+ * collapses to a 36px icon button carrying the ring,
  * matching the shell's own rail geometry; `wide` comes from the shell.
  *
  * Rendering is gated on the settings page's `showSidebarQuota` toggle, which
@@ -502,6 +556,10 @@ export function CommandCodeFooterEntry(props: CommandCodeFooterEntryProps) {
   // display" means.
   const visible = props.useCommandCodeSettings((snapshot) => snapshot.sidebarQuota)
   const view = usePanelView(props)
+  const windows = props.useCommandCodePrices((state) => state.table?.peakHours)
+  const pricingId = useId()
+  const t = props.t ?? panelTextEN
+  const pricing = useFooterPricing(windows, visible, t)
 
   const startAutoRefresh = props.startAutoRefresh
   useEffect(() => {
@@ -512,15 +570,31 @@ export function CommandCodeFooterEntry(props: CommandCodeFooterEntryProps) {
   if (!visible) return null
 
   const text = (key: PanelKey): string => view.text[key] ?? key
-  // The ring tracks the tightest window — the 5-hour one whenever it is capped,
-  // which is the limit an account runs into first, and `footerBars` is ordered
-  // that way, so the leading bar is the headline.
-  const headline = view.footerBars[0]
+  // The ring represents the account's overall monthly credit pool whenever
+  // known (avoiding duplication with the 5-hour bar below and letting the
+  // footer drop the extra monthly row). Rolling windows (5-hour, weekly) live
+  // in the 2-column grid; if no rolling windows exist, monthly falls back into
+  // the grid as a single bar.
+  const monthlyBar = view.footerBars.find((bar) => bar.label === 'monthly')
+  const windowBars = view.footerBars.filter((bar) => bar.label !== 'monthly')
+  const gridBars = windowBars.length > 0 ? windowBars : (monthlyBar !== undefined ? [monthlyBar] : [])
+  const ringBar = monthlyBar ?? windowBars[0]
+  const ringWarn = ringBar?.warn ?? false
+  const ringCaution = !ringWarn && (ringBar?.barPercent ?? 0) >= CAUTION_THRESHOLD
+  const anyWarn = view.footerBars.some((bar) => bar.warn)
+  const anyCaution = !anyWarn && view.footerBars.some((bar) => bar.barPercent >= CAUTION_THRESHOLD)
+  const isInvalidKey = view.selected?.mark === 'invalidKey'
+  const isCoolingDown = view.selected?.mark === 'coolingDown'
   // The tooltip doubles as the accessible name; it always begins with the
   // visible title, so the label the user reads is contained in the name.
-  const title = view.footTitle
+  const title = pricing !== undefined ? `${view.footTitle} · ${pricing.rate} · ${pricing.switchText}` : view.footTitle
 
   if (!props.wide) {
+    const railDotClass = anyWarn || isInvalidKey
+      ? 'ccp-railDot ccp-railDotError'
+      : pricing !== undefined
+        ? (pricing.peak ? 'ccp-railDot ccp-railDotPeak' : 'ccp-railDot ccp-railDotOffPeak')
+        : undefined
     return (
       <button
         type="button"
@@ -529,46 +603,93 @@ export function CommandCodeFooterEntry(props: CommandCodeFooterEntryProps) {
         title={title}
         onClick={() => props.open()}
       >
-        <Ring percent={headline?.barPercent ?? 0} warn={headline?.warn ?? false} size={18} />
+        <Ring percent={ringBar?.barPercent ?? 0} warn={ringWarn || isInvalidKey} caution={ringCaution || isCoolingDown} dashed={view.noKey} size={18} />
+        {railDotClass !== undefined ? <span className={railDotClass} aria-hidden="true" /> : null}
       </button>
     )
   }
 
+  const showPricing = pricing !== undefined
+  const showPlanBadge = view.planName !== '' && view.planName !== text('nav')
+  const blockingStatus = view.noKey || isInvalidKey || isCoolingDown
+  const showErrorStatus = anyWarn && !blockingStatus
+  const showRateVisible = showPricing && !blockingStatus && !showErrorStatus
+  const cardClass = anyWarn || isInvalidKey
+    ? 'ccp-foot ccp-footError'
+    : anyCaution || isCoolingDown
+      ? 'ccp-foot ccp-footCaution'
+      : view.noKey
+        ? 'ccp-foot ccp-footUnconfigured'
+        : 'ccp-foot'
+  const hasSpanRow = gridBars.length === 1
+
   return (
     <button
       type="button"
-      className="ccp-foot"
+      className={cardClass}
       aria-label={title}
+      aria-describedby={showPricing ? pricingId : undefined}
       title={title}
       onClick={() => props.open()}
     >
       <span className="ccp-footTop">
-        <Ring percent={headline?.barPercent ?? 0} warn={headline?.warn ?? false} size={16} />
+        <Ring percent={ringBar?.barPercent ?? 0} warn={ringWarn || isInvalidKey} caution={ringCaution || isCoolingDown} dashed={view.noKey} size={15} />
         <span className="ccp-footName">{text('nav')}</span>
+        {showPlanBadge ? <span className="ccp-footPlan">{view.planName}</span> : null}
         <span className="ccp-spacer" />
-        {view.status !== '' ? (
-          <span className="ccp-badgeMuted">{view.status}</span>
-        ) : view.planName !== text('nav') ? (
-          <span className="ccp-badge">{view.planName}</span>
+        {blockingStatus ? (
+          <span className={isInvalidKey ? 'ccp-footStatus ccp-footStatusError' : isCoolingDown ? 'ccp-footStatus ccp-footStatusWarn' : 'ccp-footStatus'}>{view.status}</span>
+        ) : showErrorStatus ? (
+          <span className="ccp-footStatus ccp-footStatusError">{text('exceeded')}</span>
+        ) : showRateVisible ? (
+          <span className={pricing.peak ? 'ccp-footRate ccp-footRatePeak' : 'ccp-footRate'} id={pricingId}>
+            <span className="ccp-footRateDot" aria-hidden="true" />
+            <span className="ccp-footRateLabel">{pricing.rate}</span>
+            <span className="ccp-footSrOnly"> {pricing.switchText}</span>
+          </span>
+        ) : view.status !== '' ? (
+          <span className="ccp-footStatus">{view.status}</span>
+        ) : null}
+        {showPricing && !showRateVisible ? (
+          <span className="ccp-footSrOnly" id={pricingId}>
+            <span className="ccp-footRateLabel">{pricing.rate}</span>
+            <span> {pricing.switchText}</span>
+          </span>
         ) : null}
       </span>
 
-      {view.footerBars.map((bar) => (
-        <span className="ccp-footRow" key={bar.label}>
-          <span className="ccp-footHead">
-            <span className="ccp-footLabel">{text(bar.label)}</span>
-            <span className="ccp-spacer" />
-            {bar.detail !== '' ? <span className="ccp-footAmount">{bar.detail}</span> : null}
-            <span className="ccp-footPct">{bar.percent}</span>
-          </span>
-          <span className="ccp-footBar">
-            <span
-              className={bar.warn ? 'ccp-footFill ccp-footFillWarn' : 'ccp-footFill'}
-              style={{ width: `${bar.barPercent}%` }}
-            />
-          </span>
+      {gridBars.length > 0 ? (
+        <span className="ccp-footGrid">
+          {gridBars.map((bar) => {
+            const barCaution = !bar.warn && bar.barPercent >= CAUTION_THRESHOLD
+            const spanFull = hasSpanRow
+            const fillClass = bar.warn
+              ? 'ccp-footFill ccp-footFillWarn'
+              : barCaution
+                ? 'ccp-footFill ccp-footFillCaution'
+                : 'ccp-footFill'
+            const pctClass = bar.warn
+              ? 'ccp-footPct ccp-footPctWarn'
+              : barCaution
+                ? 'ccp-footPct ccp-footPctCaution'
+                : 'ccp-footPct'
+            const scale = Math.round((bar.barPercent / 100) * 1000) / 1000
+            return (
+              <span className={spanFull ? 'ccp-footCell ccp-footCellSpan' : 'ccp-footCell'} key={bar.label}>
+                <span className="ccp-footHead">
+                  <span className="ccp-footLabel">{text(bar.label)}</span>
+                  {spanFull && bar.detail !== '' ? <span className="ccp-footAmount ccp-footAmountInline">{bar.detail}</span> : null}
+                  <span className={pctClass}>{bar.percent}</span>
+                </span>
+                <span className="ccp-footBar">
+                  <span className={fillClass} style={{ transform: `scaleX(${scale})` }} />
+                </span>
+                {!spanFull && bar.detail !== '' ? <span className="ccp-footAmount">{bar.detail}</span> : null}
+              </span>
+            )
+          })}
         </span>
-      ))}
+      ) : null}
     </button>
   )
 }
