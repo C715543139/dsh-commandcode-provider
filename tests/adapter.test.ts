@@ -14,6 +14,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { brotliCompressSync } from 'node:zlib'
 
 import { requestImageTarget } from '../src/image-request.ts'
+import { resetApiRoutePrefix, usingLegacyApiRoutes } from '../src/api-routes.ts'
 
 import {
   CommandCodeAdapter,
@@ -51,7 +52,7 @@ import {
 } from '../src/capabilities.ts'
 import type { CommandCodeAdapterDeps, CommandCodeConnectionOptions, SurfaceImagePolicy } from '../src/adapter.ts'
 import type { ContentBlock, GenerateOptions, Message, RequestMessage, StreamChunk } from '@deepseek-ai/dsh-llm'
-import { MessageId, ToolCallId, ReasoningEffortId, LlmError } from '@deepseek-ai/dsh-llm'
+import { BlockAssembler, MessageId, ToolCallId, ReasoningEffortId, LlmError } from '@deepseek-ai/dsh-llm'
 import type { RequestTimingSummary } from '../src/request-timing.ts'
 import type {
   AttachmentStore,
@@ -1114,6 +1115,100 @@ test('stream() replays reasoning blocks on the CLI transport', async () => {
   assert.equal(parts[1]!.text, 'Listing.')
 })
 
+test('#144: a payload turn with no recorded reasoning gets a placeholder for a thinking model', async () => {
+  let capturedBody: Record<string, unknown> | undefined
+  const fetchImpl = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    capturedBody = JSON.parse(String(init?.body))
+    return new Response('data: {"type":"text-delta","text":"ok"}\n\ndata: {"type":"finish","finishReason":"stop"}\n\n', { status: 200 })
+  }) as unknown as typeof fetch
+
+  // Issue #144: switching mid-session TO a thinking model used to fail every
+  // later turn, because the turns recorded before the switch (or by a
+  // non-thinking model) carry no reasoning while the gateway demands one on
+  // every earlier assistant message. The placeholder is gated on the TARGET
+  // model, so the same history stays untouched for a non-thinking one.
+  const adapter = makeAdapter({ fetchImpl })
+  await collect(adapter.stream({
+    provider: 'commandcode',
+    model: 'deepseek/deepseek-v4.1-flash',
+    messages: [
+      userMessage('List files'),
+      { id: messageId(),
+        role: 'assistant',
+        content: [{ type: 'text', text: 'No tool call here.' }],
+        source: { kind: 'model', provider: 'commandcode', model: 'moonshotai/Kimi-K2.5' } },
+      userMessage('and now?'),
+    ],
+  }))
+
+  const messages = (capturedBody!.params as Record<string, unknown>).messages as Record<string, unknown>[]
+  const assistant = messages.find((m) => m.role === 'assistant')!
+  const parts = assistant.content as Record<string, unknown>[]
+  // The reasoning part leads, exactly where a recorded one would sit.
+  assert.deepEqual(parts.map((part) => part.type), ['reasoning', 'text'])
+  assert.equal(typeof parts[0]!.text, 'string')
+  assert.notEqual(parts[0]!.text, '')
+  assert.equal(parts[1]!.text, 'No tool call here.')
+})
+
+test('#144: a non-thinking model receives no synthesized reasoning part', async () => {
+  let capturedBody: Record<string, unknown> | undefined
+  const fetchImpl = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    capturedBody = JSON.parse(String(init?.body))
+    return new Response('data: {"type":"text-delta","text":"ok"}\n\ndata: {"type":"finish","finishReason":"stop"}\n\n', { status: 200 })
+  }) as unknown as typeof fetch
+
+  const adapter = makeAdapter({ fetchImpl })
+  await collect(adapter.stream({
+    provider: 'commandcode',
+    model: 'moonshotai/Kimi-K2.5',
+    messages: [
+      userMessage('List files'),
+      { id: messageId(),
+        role: 'assistant',
+        content: [{ type: 'text', text: 'No tool call here.' }],
+        source: { kind: 'model', provider: 'commandcode', model: 'm' } },
+      userMessage('and now?'),
+    ],
+  }))
+
+  const messages = (capturedBody!.params as Record<string, unknown>).messages as Record<string, unknown>[]
+  const assistant = messages.find((m) => m.role === 'assistant')!
+  const parts = assistant.content as Record<string, unknown>[]
+  assert.deepEqual(parts.map((part) => part.type), ['text'])
+})
+
+test('a base URL that 404s the /v1 CLI route falls back to /alpha once, then stays there', async () => {
+  resetApiRoutePrefix()
+  try {
+    const paths: string[] = []
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      const url = String(input)
+      paths.push(new URL(url).pathname)
+      // A base URL that has not moved to /v1 yet serves only the legacy spelling.
+      // command-code@1.95.0 renamed every route, so the plugin probes /v1 first
+      // and must recover instead of failing the turn.
+      if (url.includes('/v1/generate')) return new Response('no such route', { status: 404 })
+      return new Response('data: {"type":"text-delta","text":"ok"}\n\ndata: {"type":"finish","finishReason":"stop"}\n\n', { status: 200 })
+    }) as unknown as typeof fetch
+    const adapter = makeAdapter({ fetchImpl })
+    const ask = () => collect(adapter.stream({
+      provider: 'commandcode',
+      model: 'deepseek/deepseek-v4.1-flash',
+      messages: [userMessage('hi')],
+    }))
+
+    assert.ok((await ask()).length > 0, 'the fallback turn must succeed')
+    assert.deepEqual(paths, ['/v1/generate', '/alpha/generate'])
+    assert.equal(usingLegacyApiRoutes(), true)
+    // The verdict is per process: the next turn goes straight to /alpha.
+    await ask()
+    assert.equal(paths.at(-1), '/alpha/generate')
+  } finally {
+    resetApiRoutePrefix()
+  }
+})
+
 test('stream() normalizes tool schemas to an object root on the CLI transport', async () => {
   let capturedBody: Record<string, unknown> | undefined
   const fetchImpl = (async (_input: RequestInfo | URL, init?: RequestInit) => {
@@ -1256,9 +1351,12 @@ test('stream() replays only paired tool calls', async () => {
   const messages = (capturedBody!.params as Record<string, unknown>).messages as Record<string, unknown>[]
   const assistant = messages.find((m) => m.role === 'assistant')!
   const parts = assistant.content as Record<string, unknown>[]
-  assert.equal(parts.length, 1)
-  assert.equal(parts[0]!.type, 'tool-call')
-  assert.equal((parts[0] as { toolCallId: string }).toolCallId, callId)
+  // A thinking model also gains its #144 reasoning part (pinned by the
+  // dedicated test above); what this one asserts is that the UNPAIRED call
+  // does not reach the wire.
+  const toolCallParts = parts.filter((part) => part.type === 'tool-call')
+  assert.equal(toolCallParts.length, 1)
+  assert.equal((toolCallParts[0] as { toolCallId: string }).toolCallId, callId)
   // The tool result round-trips under role 'tool' with the real tool name
   // (Gemini rejects tool results whose function name is empty).
   const toolMsg = messages.find((m) => m.role === 'tool')!
@@ -2917,7 +3015,9 @@ test('catalog and window probes ask for uncompressed Command Code responses', as
   const adapter = makeAdapter({ fetchImpl })
   await adapter.listModels('commandcode', { unfiltered: true })
   assert.deepEqual(await adapter.probeWindowLimits('user_test_key'), { exceeded: false, resetAt: 0 })
-  assert.deepEqual(paths, ['/provider/v1/models', '/alpha/billing/credits'])
+  // Two model reads: the routing list, then the capability view that supplies
+  // each row's reasoningEfforts. Both must ask for identity encoding.
+  assert.deepEqual(paths, ['/provider/v1/models', '/provider/v1/models', '/v1/billing/credits'])
 })
 
 // ---------------------------------------------------------------------------
@@ -3070,7 +3170,7 @@ const PLAN_FILTER_CATALOG = {
   ],
 }
 
-/** A `/alpha/billing/credits` body carrying the given plan and balances. */
+/** A `/v1/billing/credits` body carrying the given plan and balances. */
 function billingBody(planId: string | undefined, purchasedCredits: number, freeCredits: number) {
   return { credits: { monthlyCredits: 5, purchasedCredits, freeCredits, ...(planId === undefined ? {} : { planId }) } }
 }
@@ -3078,8 +3178,8 @@ function billingBody(planId: string | undefined, purchasedCredits: number, freeC
 /** The whoami/subscriptions pair for a subscription in the given state. */
 function subscriptionStubs(planId: string, status: string) {
   return {
-    '/alpha/whoami': { status: 200, body: { success: true, user: { id: 'u1' }, org: { id: 'org1' } } },
-    '/alpha/billing/subscriptions': { status: 200, body: { success: true, data: { planId, status } } },
+    '/v1/whoami': { status: 200, body: { success: true, user: { id: 'u1' }, org: { id: 'org1' } } },
+    '/v1/billing/subscriptions': { status: 200, body: { success: true, data: { planId, status } } },
   }
 }
 
@@ -3087,7 +3187,7 @@ test('listModels() hides models above the account plan tier', async () => {
   const { fetchImpl } = fetchRouting({
     '/provider/v1/models': { status: 200, body: PLAN_FILTER_CATALOG },
     ...subscriptionStubs('individual-go', 'active'),
-    '/alpha/billing/credits': { status: 200, body: billingBody(undefined, 0, 0) },
+    '/v1/billing/credits': { status: 200, body: billingBody(undefined, 0, 0) },
   })
   const adapter = makeAdapter({ fetchImpl })
   const ids = (await adapter.listModels('commandcode')).map((m) => m.id)
@@ -3098,7 +3198,7 @@ test('listModels() fails open when the subscription is not active', async () => 
   const { fetchImpl } = fetchRouting({
     '/provider/v1/models': { status: 200, body: PLAN_FILTER_CATALOG },
     ...subscriptionStubs('individual-go', 'canceled'),
-    '/alpha/billing/credits': { status: 200, body: billingBody(undefined, 0, 0) },
+    '/v1/billing/credits': { status: 200, body: billingBody(undefined, 0, 0) },
   })
   const adapter = makeAdapter({ fetchImpl })
   const ids = (await adapter.listModels('commandcode')).map((m) => m.id)
@@ -3108,9 +3208,9 @@ test('listModels() fails open when the subscription is not active', async () => 
 test('listModels() falls back to credits.planId when subscriptions fails', async () => {
   const { fetchImpl } = fetchRouting({
     '/provider/v1/models': { status: 200, body: PLAN_FILTER_CATALOG },
-    '/alpha/whoami': { status: 200, body: { success: true, user: { id: 'u1' }, org: { id: 'org1' } } },
-    '/alpha/billing/subscriptions': { status: 500, body: {} },
-    '/alpha/billing/credits': { status: 200, body: billingBody('individual-go', 0, 0) },
+    '/v1/whoami': { status: 200, body: { success: true, user: { id: 'u1' }, org: { id: 'org1' } } },
+    '/v1/billing/subscriptions': { status: 500, body: {} },
+    '/v1/billing/credits': { status: 200, body: billingBody('individual-go', 0, 0) },
   })
   const adapter = makeAdapter({ fetchImpl })
   const ids = (await adapter.listModels('commandcode')).map((m) => m.id)
@@ -3121,7 +3221,7 @@ test('listModels() keeps every model when the account holds on-demand credits', 
   const { fetchImpl } = fetchRouting({
     '/provider/v1/models': { status: 200, body: PLAN_FILTER_CATALOG },
     ...subscriptionStubs('individual-go', 'active'),
-    '/alpha/billing/credits': { status: 200, body: billingBody(undefined, 5, 0) },
+    '/v1/billing/credits': { status: 200, body: billingBody(undefined, 5, 0) },
   })
   const adapter = makeAdapter({ fetchImpl })
   const ids = (await adapter.listModels('commandcode')).map((m) => m.id)
@@ -3136,7 +3236,7 @@ test('allowanceTier() answers the pool\'s highest allowance bracket', async () =
     const { fetchImpl } = fetchRouting({
       '/provider/v1/models': { status: 200, body: PLAN_FILTER_CATALOG },
       ...subscriptionStubs(planId, status),
-      '/alpha/billing/credits': { status: 200, body: billingBody(undefined, 0, 0) },
+      '/v1/billing/credits': { status: 200, body: billingBody(undefined, 0, 0) },
     })
     return makeAdapter({ fetchImpl }).allowanceTier()
   }
@@ -3157,9 +3257,9 @@ test('allowanceTier() answers the pool\'s highest allowance bracket', async () =
   // hides the allowance rather than inventing one.
   const { fetchImpl } = fetchRouting({
     '/provider/v1/models': { status: 200, body: PLAN_FILTER_CATALOG },
-    '/alpha/whoami': { status: 200, body: { success: true, user: { id: 'u1' }, org: { id: 'org1' } } },
-    '/alpha/billing/subscriptions': { status: 500, body: {} },
-    '/alpha/billing/credits': { status: 500, body: {} },
+    '/v1/whoami': { status: 200, body: { success: true, user: { id: 'u1' }, org: { id: 'org1' } } },
+    '/v1/billing/subscriptions': { status: 500, body: {} },
+    '/v1/billing/credits': { status: 500, body: {} },
   })
   assert.equal(await makeAdapter({ fetchImpl }).allowanceTier(), undefined)
 })
@@ -3167,7 +3267,7 @@ test('allowanceTier() answers the pool\'s highest allowance bracket', async () =
 test('listModels() fails open when the billing endpoint fails', async () => {
   const { fetchImpl } = fetchRouting({
     '/provider/v1/models': { status: 200, body: PLAN_FILTER_CATALOG },
-    '/alpha/billing/credits': { status: 500, body: {} },
+    '/v1/billing/credits': { status: 500, body: {} },
   })
   const adapter = makeAdapter({ fetchImpl })
   const ids = (await adapter.listModels('commandcode')).map((m) => m.id)
@@ -3177,7 +3277,7 @@ test('listModels() fails open when the billing endpoint fails', async () => {
 test('listModels() skips the plan filter (and its fetch) when filterModelsByPlan is false', async () => {
   const { fetchImpl, calls } = fetchRouting({
     '/provider/v1/models': { status: 200, body: PLAN_FILTER_CATALOG },
-    '/alpha/billing/credits': { status: 200, body: billingBody('individual-go', 0, 0) },
+    '/v1/billing/credits': { status: 200, body: billingBody('individual-go', 0, 0) },
   })
   const adapter = makeAdapter({
     fetchImpl,
@@ -3192,21 +3292,21 @@ test('listModels() skips the plan filter (and its fetch) when filterModelsByPlan
   })
   const ids = (await adapter.listModels('commandcode')).map((m) => m.id)
   assert.equal(ids.length, PLAN_FILTER_CATALOG.data.length)
-  assert.equal(calls.get('/alpha/billing/credits') ?? 0, 0)
+  assert.equal(calls.get('/v1/billing/credits') ?? 0, 0)
 })
 
 test('listModels() caches the billing access across picker loads', async () => {
   const { fetchImpl, calls } = fetchRouting({
     '/provider/v1/models': { status: 200, body: PLAN_FILTER_CATALOG },
     ...subscriptionStubs('individual-pro', 'active'),
-    '/alpha/billing/credits': { status: 200, body: billingBody(undefined, 0, 0) },
+    '/v1/billing/credits': { status: 200, body: billingBody(undefined, 0, 0) },
   })
   const adapter = makeAdapter({ fetchImpl })
   await adapter.listModels('commandcode')
   const ids = (await adapter.listModels('commandcode')).map((m) => m.id)
-  assert.equal(calls.get('/alpha/whoami'), 1)
-  assert.equal(calls.get('/alpha/billing/subscriptions'), 1)
-  assert.equal(calls.get('/alpha/billing/credits'), 1)
+  assert.equal(calls.get('/v1/whoami'), 1)
+  assert.equal(calls.get('/v1/billing/subscriptions'), 1)
+  assert.equal(calls.get('/v1/billing/credits'), 1)
   assert.deepEqual(ids.sort(), ['claude-sonnet-5', 'deepseek/deepseek-v4-pro', 'some-future-model'])
 })
 
@@ -3220,12 +3320,12 @@ test('套餐缓存按网关隔离，同一密钥在新网关重新查询套餐',
     fetchImpl: (async (input: RequestInfo | URL) => {
       const url = String(input)
       if (url.endsWith('/provider/v1/models')) return new Response(JSON.stringify(PLAN_FILTER_CATALOG))
-      if (url.endsWith('/alpha/whoami')) return new Response(JSON.stringify({ org: { id: 'org1' } }))
-      if (url.includes('/alpha/billing/subscriptions')) {
+      if (url.endsWith('/v1/whoami')) return new Response(JSON.stringify({ org: { id: 'org1' } }))
+      if (url.includes('/v1/billing/subscriptions')) {
         subscriptions.push(new URL(url).origin)
         return new Response(JSON.stringify({ data: { status: 'active', planId: apiBase === 'https://first.invalid' ? 'individual-go' : 'individual-pro' } }))
       }
-      if (url.endsWith('/alpha/billing/credits')) return new Response(JSON.stringify(billingBody(undefined, 0, 0)))
+      if (url.endsWith('/v1/billing/credits')) return new Response(JSON.stringify(billingBody(undefined, 0, 0)))
       throw new Error(`Unexpected request: ${url}`)
     }) as typeof fetch,
   })
@@ -3245,8 +3345,8 @@ test('listModels() lists a model only another account in the pool includes', asy
   // other account could run was hidden outright — which no request could fix.
   const catalog = { '/provider/v1/models': { status: 200, body: PLAN_FILTER_CATALOG } }
   const { fetchImpl } = fetchRoutingByKey({
-    'key-go': { ...catalog, ...subscriptionStubs('individual-go', 'active'), '/alpha/billing/credits': { status: 200, body: billingBody(undefined, 0, 0) } },
-    'key-pro': { ...catalog, ...subscriptionStubs('individual-pro', 'active'), '/alpha/billing/credits': { status: 200, body: billingBody(undefined, 0, 0) } },
+    'key-go': { ...catalog, ...subscriptionStubs('individual-go', 'active'), '/v1/billing/credits': { status: 200, body: billingBody(undefined, 0, 0) } },
+    'key-pro': { ...catalog, ...subscriptionStubs('individual-pro', 'active'), '/v1/billing/credits': { status: 200, body: billingBody(undefined, 0, 0) } },
   })
   const adapter = makeAdapter({
     fetchImpl,
@@ -3267,7 +3367,7 @@ test('listModels() shows a Provider-tier model once one account reaches that tie
   const goOrPro = (planId: string) => ({
     ...catalog,
     ...subscriptionStubs(planId, 'active'),
-    '/alpha/billing/credits': { status: 200, body: billingBody(undefined, 0, 0) },
+    '/v1/billing/credits': { status: 200, body: billingBody(undefined, 0, 0) },
   })
   const { fetchImpl } = fetchRoutingByKey({
     'key-go': goOrPro('individual-go'),
@@ -3289,7 +3389,7 @@ test('listModels() fails open when one account’s billing facts are unknown', a
   // model somebody can run is the one failure this filter must never cause.
   const catalog = { '/provider/v1/models': { status: 200, body: PLAN_FILTER_CATALOG } }
   const { fetchImpl } = fetchRoutingByKey({
-    'key-go': { ...catalog, ...subscriptionStubs('individual-go', 'active'), '/alpha/billing/credits': { status: 200, body: billingBody(undefined, 0, 0) } },
+    'key-go': { ...catalog, ...subscriptionStubs('individual-go', 'active'), '/v1/billing/credits': { status: 200, body: billingBody(undefined, 0, 0) } },
     // Every billing endpoint 404s for this key: its access is unknown.
     'key-unknown': catalog,
   })
@@ -3307,7 +3407,7 @@ test('listModels() reads each account’s billing facts once per TTL', async () 
   const plan = (planId: string) => ({
     ...catalog,
     ...subscriptionStubs(planId, 'active'),
-    '/alpha/billing/credits': { status: 200, body: billingBody(undefined, 0, 0) },
+    '/v1/billing/credits': { status: 200, body: billingBody(undefined, 0, 0) },
   })
   const { fetchImpl, calls } = fetchRoutingByKey({ 'key-go': plan('individual-go'), 'key-pro': plan('individual-pro') })
   const adapter = makeAdapter({
@@ -3319,7 +3419,7 @@ test('listModels() reads each account’s billing facts once per TTL', async () 
   await adapter.listModels('commandcode')
   // One whoami per ACCOUNT (not per picker load): the extra accounts cost
   // their three requests once per BILLING_ACCESS_TTL_MS.
-  assert.deepEqual(calls.filter((call) => call.path === '/alpha/whoami').map((call) => call.key).sort(), ['key-go', 'key-pro'])
+  assert.deepEqual(calls.filter((call) => call.path === '/v1/whoami').map((call) => call.key).sort(), ['key-go', 'key-pro'])
 })
 
 // Visible-model allowlist (listModels narrows the picker; unfiltered serves the page catalog)
@@ -3327,7 +3427,7 @@ test('listModels() narrows the picker to visibleModels after the plan filter', a
   const { fetchImpl } = fetchRouting({
     '/provider/v1/models': { status: 200, body: PLAN_FILTER_CATALOG },
     ...subscriptionStubs('individual-go', 'active'),
-    '/alpha/billing/credits': { status: 200, body: billingBody(undefined, 0, 0) },
+    '/v1/billing/credits': { status: 200, body: billingBody(undefined, 0, 0) },
   })
   const adapter = makeAdapter({
     fetchImpl,
@@ -3349,7 +3449,7 @@ test('listModels() shows everything when visibleModels is empty or unset', async
     const { fetchImpl } = fetchRouting({
       '/provider/v1/models': { status: 200, body: PLAN_FILTER_CATALOG },
       ...subscriptionStubs('individual-go', 'active'),
-      '/alpha/billing/credits': { status: 200, body: billingBody(undefined, 0, 0) },
+      '/v1/billing/credits': { status: 200, body: billingBody(undefined, 0, 0) },
     })
     const adapter = makeAdapter({
       fetchImpl,
@@ -3371,7 +3471,7 @@ test('listModels({ unfiltered: true }) serves the full catalog for the page edit
   const { fetchImpl } = fetchRouting({
     '/provider/v1/models': { status: 200, body: PLAN_FILTER_CATALOG },
     ...subscriptionStubs('individual-go', 'active'),
-    '/alpha/billing/credits': { status: 200, body: billingBody(undefined, 0, 0) },
+    '/v1/billing/credits': { status: 200, body: billingBody(undefined, 0, 0) },
   })
   const adapter = makeAdapter({
     fetchImpl,
@@ -3394,7 +3494,7 @@ test('listModels() lets a modelVisibility flag decide one model on its own', asy
     const { fetchImpl } = fetchRouting({
       '/provider/v1/models': { status: 200, body: PLAN_FILTER_CATALOG },
       ...subscriptionStubs('individual-go', 'active'),
-      '/alpha/billing/credits': { status: 200, body: billingBody(undefined, 0, 0) },
+      '/v1/billing/credits': { status: 200, body: billingBody(undefined, 0, 0) },
     })
     const adapter = makeAdapter({
       fetchImpl,
@@ -3434,7 +3534,7 @@ test('listModels() ignores a non-boolean override instead of hiding the model', 
   const { fetchImpl } = fetchRouting({
     '/provider/v1/models': { status: 200, body: PLAN_FILTER_CATALOG },
     ...subscriptionStubs('individual-go', 'active'),
-    '/alpha/billing/credits': { status: 200, body: billingBody(undefined, 0, 0) },
+    '/v1/billing/credits': { status: 200, body: billingBody(undefined, 0, 0) },
   })
   const adapter = makeAdapter({
     fetchImpl,
@@ -3717,7 +3817,7 @@ test('openai protocol sends flat body and replays reasoning_content in history',
 // only reasoning (a thinking-only stop, or an empty answer) is therefore the
 // shape that broke every later turn of a GOAT session — the request, not the
 // turn, is rejected, so the conversation died permanently once such a turn was
-// in its history. `/alpha/generate` carries reasoning as a content PART with no
+// in its history. `/v1/generate` carries reasoning as a content PART with no
 // null/empty distinction (also measured 200), which is why the same session
 // worked on the CLI path and on other providers.
 // ---------------------------------------------------------------------------
@@ -3747,6 +3847,46 @@ async function captureOpenAiBody(messages: Message[], model: string): Promise<Re
   assert.ok(capturedBody, 'the request body must have been captured')
   return capturedBody
 }
+
+test('#144: openai transport fills reasoning_content for a thinking model', async () => {
+  const body = await captureOpenAiBody([
+    userMessage('hi'),
+    {
+      id: messageId(),
+      role: 'assistant',
+      content: [{ type: 'text', text: 'answered before the model switch' }],
+      source: { kind: 'model', provider: 'commandcode', model: 'moonshotai/Kimi-K2.5' },
+    },
+    userMessage('go on'),
+  ], 'deepseek/deepseek-v4.1-flash')
+
+  const wireMessages = body.messages as Record<string, unknown>[]
+  const assistant = wireMessages.find((m) => m.role === 'assistant')!
+  const reasoning = assistant.reasoning_content
+  assert.equal(typeof reasoning, 'string')
+  assert.notEqual(reasoning, '')
+  // The real text still travels in `content`; the placeholder only satisfies
+  // the field the thinking model refuses to do without.
+  assert.equal(assistant.content, 'answered before the model switch')
+})
+
+test('#144: openai transport leaves a non-thinking model without the field', async () => {
+  const body = await captureOpenAiBody([
+    userMessage('hi'),
+    {
+      id: messageId(),
+      role: 'assistant',
+      content: [{ type: 'text', text: 'plain answer' }],
+      source: { kind: 'model', provider: 'commandcode', model: 'm' },
+    },
+    userMessage('go on'),
+  ], 'moonshotai/Kimi-K2.5')
+
+  const wireMessages = body.messages as Record<string, unknown>[]
+  const assistant = wireMessages.find((m) => m.role === 'assistant')!
+  assert.equal(assistant.reasoning_content, undefined)
+  assert.equal(assistant.content, 'plain answer')
+})
 
 test('#122: a reasoning-only assistant turn replays as content "" — never null', async () => {
   const body = await captureOpenAiBody([
@@ -4178,14 +4318,14 @@ test('auto protocol falls back to CLI on 403 upgrade_required and caches per acc
   assert.ok(firstChunks.some((c) => c.type === 'text-delta'))
   assert.equal(calls.length, 2)
   assert.ok(calls[0]!.includes('/provider/v1/chat/completions'))
-  assert.ok(calls[1]!.includes('/alpha/generate'))
+  assert.ok(calls[1]!.includes('/v1/generate'))
 
-  // Second request should go straight to /alpha/generate because the key's
+  // Second request should go straight to /v1/generate because the key's
   // Go-plan rejection is remembered for PROTOCOL_CACHE_TTL_MS.
   const secondChunks = await collect(adapter.stream({ provider: 'commandcode', model: 'deepseek/deepseek-v4-flash', messages: [userMessage('hi')] }))
   assert.ok(secondChunks.some((c) => c.type === 'text-delta'))
   assert.equal(calls.length, 3)
-  assert.ok(calls[2]!.includes('/alpha/generate'))
+  assert.ok(calls[2]!.includes('/v1/generate'))
 })
 
 test('协议回退缓存不会把旧网关的同一密钥带到新网关', async () => {
@@ -4200,7 +4340,7 @@ test('协议回退缓存不会把旧网关的同一密钥带到新网关', async
       if (target.origin === 'https://first.invalid' && target.pathname === '/provider/v1/chat/completions') {
         return new Response('{"error":{"code":"upgrade_required"}}', { status: 403 })
       }
-      return new Response(url.endsWith('/alpha/generate')
+      return new Response(url.endsWith('/v1/generate')
         ? FINISH_STREAM
         : 'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n')
     }) as typeof fetch,
@@ -4212,7 +4352,7 @@ test('协议回退缓存不会把旧网关的同一密钥带到新网关', async
   apiBase = 'https://first.invalid.review.invalid'
   await collect(adapter.stream(options))
   assert.deepEqual(paths.map((url) => new URL(url).pathname), [
-    '/provider/v1/chat/completions', '/alpha/generate', '/alpha/generate', '/provider/v1/chat/completions',
+    '/provider/v1/chat/completions', '/v1/generate', '/v1/generate', '/provider/v1/chat/completions',
   ])
 })
 
@@ -4930,7 +5070,7 @@ test('会话标题回退到 CLI 时继续关闭思考，后续普通调用保留
       const path = new URL(String(input)).pathname
       const body = JSON.parse(String(init?.body)) as Record<string, unknown>
       paths.push(path)
-      sent.push(path === '/alpha/generate' ? body.params as Record<string, unknown> : body)
+      sent.push(path === '/v1/generate' ? body.params as Record<string, unknown> : body)
       return path === '/provider/v1/chat/completions'
         ? new Response('{"error":{"code":"upgrade_required"}}', { status: 403 }) : okStream('cli')
     }) as typeof fetch,
@@ -4941,7 +5081,7 @@ test('会话标题回退到 CLI 时继续关闭思考，后续普通调用保留
   }
   await collect(adapter.stream({ ...options, purpose: 'session-title' }))
   await collect(adapter.stream(options))
-  assert.deepEqual(paths, ['/provider/v1/chat/completions', '/alpha/generate', '/alpha/generate'])
+  assert.deepEqual(paths, ['/provider/v1/chat/completions', '/v1/generate', '/v1/generate'])
   assert.deepEqual(sent.map(params => params.reasoning_effort), ['off', 'off', 'high'])
   assert.deepEqual(sent.map(params => params.max_tokens), [64, 64, 64])
 })
@@ -4989,8 +5129,9 @@ function deepseekMessagesAdapter(
         ] }), { status: 200, headers: { 'content-type': 'application/json' } })
       }
       const path = new URL(url).pathname
-      // 账单、配额等旁路端点与断言无关。
-      if (path !== '/alpha/generate' && !path.startsWith('/provider/v1/')) {
+      // 账单、配额等旁路端点与断言无关；目录读取（含能力视图）同样不是
+      // 「这次调用走了哪个传输」的证据，只记录真正的生成端点。
+      if (path === '/provider/v1/models' || (path !== '/v1/generate' && !path.startsWith('/provider/v1/'))) {
         return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
       }
       paths.push(path)
@@ -5864,8 +6005,9 @@ test('a Messages thinking signature is replayed on the next turn, and dropped wh
   // Per-block metadata, index-aligned with the emitted blocks.
   assert.deepEqual(replay?.blocks, [{ type: 'reasoning', signature: 'sig-abc-123' }, { type: 'tool-call' }])
 
-  // The next turn replays the thinking block WITH its signature; the endpoint
-  // answers `thinking.signature: Field required` without one.
+  // The next turn replays the thinking block WITH its signature. An unsigned
+  // one is silently dropped by the endpoint instead (re-measured 2026-12-08:
+  // HTTP 200 either way, so dropping it client-side loses nothing and says so).
   const withSignature: Message = {
     id: messageId(), role: 'assistant',
     source: { kind: 'model', provider: 'commandcode', model: 'claude-opus-4-8', replayState: replay },
@@ -5883,19 +6025,374 @@ test('a Messages thinking signature is replayed on the next turn, and dropped wh
   const parts = assistant.content as Array<Record<string, unknown>>
   assert.deepEqual(parts[0], { type: 'thinking', thinking: 'weighing options', signature: 'sig-abc-123' })
 
-  // Without a recorded signature the thinking block is dropped rather than sent
-  // half-formed: replaying it unanswered would fail the whole request.
+  // Without a recorded signature the reasoning is omitted rather than replayed
+  // as a half-formed `thinking` block: the endpoint silently discards an
+  // unsigned thinking block, so sending one would lose the context with no
+  // error to observe (issue #145), and replaying it as `text` would put the
+  // model's scratchpad in the spoken-reply channel. The durable block stays
+  // `reasoning`, so DSH still renders it in a collapsed Think row.
   const withoutSignature: Message = { ...withSignature, source: { kind: 'model', provider: 'commandcode', model: 'claude-opus-4-8' } }
   await collect(adapter.stream({
     provider: 'commandcode', model: 'claude-opus-4-8',
     tools: [{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } as never }],
     messages: [userMessage('read it'), withoutSignature, toolMessage(ToolCallId('toolu_01Z'), [{ type: 'text', text: 'contents' }])],
   }))
-  const dropped = (sent()[2]!.messages as WireMessage[])[1]!
-  const kept = (dropped.content as Array<Record<string, unknown>>).filter((part) => part.type !== 'thinking')
-  assert.equal(kept.length, (dropped.content as unknown[]).length, 'no thinking block may survive without its signature')
-  assert.equal((dropped.content as Array<Record<string, unknown>>)[0]!.type, 'tool_use')
+  const unsigned = (sent()[2]!.messages as WireMessage[])[1]!
+  assert.deepEqual(unsigned.content, [
+    { type: 'tool_use', id: 'toolu_01Z', name: 'read', input: {} },
+  ])
 })
+
+// ---------------------------------------------------------------------------
+// Reasoning placeholders and replay (issue #145)
+//
+// The Messages gateway reports "no thinking to show" as a placeholder block
+// whose text is `" "` (quote, space, quote), and it silently discards a
+// replayed `thinking` block that carries no signature. Both defects are fixed
+// at the provider boundary: the placeholder never becomes a block, and
+// reasoning that cannot be replayed verbatim is left out of the request.
+// ---------------------------------------------------------------------------
+
+/** One SSE frame in the Messages event order the endpoint emits. */
+function messagesFrame(event: string, data: unknown): string {
+  return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
+}
+
+/** Feed a chunk list through DSH's own assembler, as the agent loop does. */
+function assembleChunks(chunks: readonly StreamChunk[]): BlockAssembler {
+  const assembly = new BlockAssembler()
+  for (const chunk of chunks) assembly.push(chunk)
+  return assembly
+}
+
+/** A Messages response carrying one thinking block and one text block. */
+function messagesThinkingStream(thinkingDeltas: readonly string[], text = 'ok'): Response {
+  return new Response([
+    messagesFrame('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } }),
+    ...thinkingDeltas.map((thinking) => messagesFrame('content_block_delta', {
+      type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking },
+    })),
+    messagesFrame('content_block_stop', { type: 'content_block_stop', index: 0 }),
+    messagesFrame('content_block_start', { type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } }),
+    messagesFrame('content_block_delta', { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text } }),
+    messagesFrame('content_block_stop', { type: 'content_block_stop', index: 1 }),
+    messagesFrame('message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { input_tokens: 5, output_tokens: 2 } }),
+    messagesFrame('message_stop', { type: 'message_stop' }),
+  ].join(''), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+}
+
+test('Messages drops a placeholder-only reasoning block instead of opening an empty Think row', async () => {
+  const { adapter } = messagesAdapter(() => messagesThinkingStream(['"', ' "']))
+  const chunks = await collect(adapter.stream({ provider: 'commandcode', model: 'claude-opus-4-8', messages: [userMessage('hi')] }))
+  assert.equal(chunks.some((chunk) => chunk.type === 'block-start' && chunk.blockType === 'reasoning'), false)
+  assert.equal(chunks.some((chunk) => chunk.type === 'reasoning-delta'), false)
+  const assembly = assembleChunks(chunks)
+  assert.deepEqual(assembly.blocks(), [{ type: 'text', text: 'ok' }])
+  // The replay envelope stays index-aligned with the emitted blocks.
+  assert.deepEqual(assembly.replayState?.blocks, [{ type: 'text' }])
+})
+
+test('a placeholder-only reasoning turn still classifies as empty and retries', async () => {
+  const { adapter } = messagesAdapter(() => new Response([
+    messagesFrame('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } }),
+    messagesFrame('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: '"' } }),
+    messagesFrame('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: ' "' } }),
+    messagesFrame('content_block_stop', { type: 'content_block_stop', index: 0 }),
+    messagesFrame('message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { input_tokens: 5, output_tokens: 2 } }),
+    messagesFrame('message_stop', { type: 'message_stop' }),
+  ].join(''), { status: 200, headers: { 'content-type': 'text/event-stream' } }))
+  await assert.rejects(
+    collect(adapter.stream({ provider: 'commandcode', model: 'claude-opus-4-8', messages: [userMessage('hi')] })),
+    (error: unknown) => (error as { code?: string }).code === 'EMPTY_RESPONSE',
+  )
+})
+
+test('Messages strips the placeholder prefix and keeps the real reasoning', async () => {
+  const { adapter } = messagesAdapter(() => messagesThinkingStream(['"', ' "', 'weighing options']))
+  const chunks = await collect(adapter.stream({ provider: 'commandcode', model: 'claude-opus-4-8', messages: [userMessage('hi')] }))
+  const reasoning = chunks.filter((chunk) => chunk.type === 'reasoning-delta').map((chunk) => chunk.text).join('')
+  assert.equal(reasoning, 'weighing options')
+  assert.deepEqual(assembleChunks(chunks).blocks(), [
+    { type: 'reasoning', text: 'weighing options' },
+    { type: 'text', text: 'ok' },
+  ])
+})
+
+test('Messages keeps reasoning that merely contains quotes', async () => {
+  const { adapter } = messagesAdapter(() => messagesThinkingStream(['He said "hello"']))
+  const chunks = await collect(adapter.stream({ provider: 'commandcode', model: 'claude-opus-4-8', messages: [userMessage('hi')] }))
+  const reasoning = chunks.filter((chunk) => chunk.type === 'reasoning-delta').map((chunk) => chunk.text).join('')
+  assert.equal(reasoning, 'He said "hello"')
+})
+
+test('Messages keeps a signature that arrives only at content_block_start', async () => {
+  const { adapter } = messagesAdapter(() => new Response([
+    messagesFrame('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: 'weighing options', signature: 'sig-start' } }),
+    messagesFrame('content_block_stop', { type: 'content_block_stop', index: 0 }),
+    messagesFrame('content_block_start', { type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } }),
+    messagesFrame('content_block_delta', { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'ok' } }),
+    messagesFrame('content_block_stop', { type: 'content_block_stop', index: 1 }),
+    messagesFrame('message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { input_tokens: 5, output_tokens: 2 } }),
+    messagesFrame('message_stop', { type: 'message_stop' }),
+  ].join(''), { status: 200, headers: { 'content-type': 'text/event-stream' } }))
+  const chunks = await collect(adapter.stream({ provider: 'commandcode', model: 'claude-opus-4-8', messages: [userMessage('hi')] }))
+  const assembly = assembleChunks(chunks)
+  // The initial text lives in `thinking`, not `text`, so reading `text` alone
+  // would lose it.
+  assert.deepEqual(assembly.blocks(), [{ type: 'reasoning', text: 'weighing options' }, { type: 'text', text: 'ok' }])
+  assert.deepEqual(assembly.replayState?.blocks, [{ type: 'reasoning', signature: 'sig-start' }, { type: 'text' }])
+})
+
+test('Messages drops a signature whose reasoning text lost the placeholder prefix', async () => {
+  // A signed block whose text legitimately starts with the gateway's `" "`
+  // placeholder is emitted stripped. A signature covers the exact bytes the
+  // gateway signed, so replaying the stripped text under it would fail
+  // Anthropic's verification (HTTP 400). The block must be replayed unsigned.
+  const { adapter } = messagesAdapter(() => new Response([
+    messagesFrame('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } }),
+    messagesFrame('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: '" "' } }),
+    messagesFrame('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'is a placeholder' } }),
+    messagesFrame('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'sig-signed-before-strip' } }),
+    messagesFrame('content_block_stop', { type: 'content_block_stop', index: 0 }),
+    messagesFrame('content_block_start', { type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } }),
+    messagesFrame('content_block_delta', { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'ok' } }),
+    messagesFrame('content_block_stop', { type: 'content_block_stop', index: 1 }),
+    messagesFrame('message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { input_tokens: 5, output_tokens: 2 } }),
+    messagesFrame('message_stop', { type: 'message_stop' }),
+  ].join(''), { status: 200, headers: { 'content-type': 'text/event-stream' } }))
+  const chunks = await collect(adapter.stream({ provider: 'commandcode', model: 'claude-opus-4-8', messages: [userMessage('hi')] }))
+  const assembly = assembleChunks(chunks)
+  assert.deepEqual(assembly.blocks(), [
+    { type: 'reasoning', text: 'is a placeholder' },
+    { type: 'text', text: 'ok' },
+  ])
+  assert.deepEqual(assembly.replayState?.blocks, [{ type: 'reasoning' }, { type: 'text' }])
+})
+
+test('Messages drops a start-carried signature when its reasoning text was stripped', async () => {
+  const { adapter } = messagesAdapter(() => new Response([
+    messagesFrame('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '" "is a placeholder', signature: 'sig-start' } }),
+    messagesFrame('content_block_stop', { type: 'content_block_stop', index: 0 }),
+    messagesFrame('content_block_start', { type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } }),
+    messagesFrame('content_block_delta', { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'ok' } }),
+    messagesFrame('content_block_stop', { type: 'content_block_stop', index: 1 }),
+    messagesFrame('message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { input_tokens: 5, output_tokens: 2 } }),
+    messagesFrame('message_stop', { type: 'message_stop' }),
+  ].join(''), { status: 200, headers: { 'content-type': 'text/event-stream' } }))
+  const assembly = assembleChunks(await collect(adapter.stream({ provider: 'commandcode', model: 'claude-opus-4-8', messages: [userMessage('hi')] })))
+  assert.deepEqual(assembly.blocks(), [
+    { type: 'reasoning', text: 'is a placeholder' },
+    { type: 'text', text: 'ok' },
+  ])
+  assert.deepEqual(assembly.replayState?.blocks, [{ type: 'reasoning' }, { type: 'text' }])
+})
+
+test('Messages omits unsigned reasoning instead of replaying it as text', async () => {
+  const { adapter, sent } = messagesAdapter(() => messagesStream('ok'))
+  const history: Message = {
+    id: messageId(), role: 'assistant',
+    source: { kind: 'model', provider: 'commandcode', model: 'claude-opus-4-8' },
+    content: [{ type: 'reasoning', text: 'weighing options' }, { type: 'text', text: 'answer' }],
+  }
+  await collect(adapter.stream({ provider: 'commandcode', model: 'claude-opus-4-8', messages: [userMessage('hi'), history] }))
+  const assistant = (sent()[0]!.messages as WireMessage[])[1]!
+  // The endpoint silently discards an unsigned `thinking` block, so replaying
+  // one would lose the reasoning with no error to observe. It is not sent as
+  // `text` either: assistant prose would present the model's scratchpad as
+  // something it said, and the signed replay this PR fixes means an unsigned
+  // block is the exception, not the normal path.
+  assert.deepEqual(assistant.content, [
+    { type: 'text', text: 'answer' },
+  ])
+  // The durable block is untouched: DSH still renders it as a Think row.
+  assert.deepEqual(history.content, [{ type: 'reasoning', text: 'weighing options' }, { type: 'text', text: 'answer' }])
+})
+
+test('Messages omits a stored placeholder instead of replaying it as text', async () => {
+  const { adapter, sent } = messagesAdapter(() => messagesStream('ok'))
+  const history: Message = {
+    id: messageId(), role: 'assistant',
+    source: { kind: 'model', provider: 'commandcode', model: 'claude-opus-4-8' },
+    content: [{ type: 'reasoning', text: '" "' }, { type: 'text', text: 'answer' }],
+  }
+  await collect(adapter.stream({ provider: 'commandcode', model: 'claude-opus-4-8', messages: [userMessage('hi'), history] }))
+  const assistant = (sent()[0]!.messages as WireMessage[])[1]!
+  assert.deepEqual(assistant.content, [{ type: 'text', text: 'answer' }])
+})
+
+test('Messages attaches each signature to its own block across an unpaired tool call', async () => {
+  const { adapter, sent } = messagesAdapter(() => messagesStream('ok'))
+  const history: Message = {
+    id: messageId(), role: 'assistant',
+    source: {
+      kind: 'model', provider: 'commandcode', model: 'claude-opus-4-8',
+      replayState: {
+        response: { protocol: 'messages', headers: {} },
+        blocks: [{ type: 'reasoning', signature: 'sig-first' }, { type: 'tool-call' }, { type: 'reasoning', signature: 'sig-second' }],
+      },
+    },
+    content: [
+      { type: 'reasoning', text: 'first' },
+      { type: 'tool-call', id: ToolCallId('toolu_01UNPAIRED'), name: 'read', arguments: '{}' },
+      { type: 'reasoning', text: 'second' },
+    ],
+  }
+  await collect(adapter.stream({ provider: 'commandcode', model: 'claude-opus-4-8', messages: [userMessage('hi'), history] }))
+  const assistant = (sent()[0]!.messages as WireMessage[])[1]!
+  // A separate `position` counter skipped the unpaired tool call, so the second
+  // reasoning block read the tool-call entry and lost its signature.
+  assert.deepEqual(assistant.content, [
+    { type: 'thinking', thinking: 'first', signature: 'sig-first' },
+    { type: 'thinking', thinking: 'second', signature: 'sig-second' },
+  ])
+})
+
+test('Messages omits reasoning when the replay envelope does not line up', async () => {
+  const cases: Array<[string, unknown]> = [
+    ['wrong length', { response: { protocol: 'messages', headers: {} }, blocks: [{ type: 'reasoning', signature: 'sig' }] }],
+    ['wrong protocol', { response: { protocol: 'openai', headers: {} }, blocks: [{ type: 'reasoning', signature: 'sig' }, { type: 'text' }] }],
+    ['wrong block type', { response: { protocol: 'messages', headers: {} }, blocks: [{ type: 'text' }, { type: 'text' }] }],
+    ['empty signature', { response: { protocol: 'messages', headers: {} }, blocks: [{ type: 'reasoning', signature: '' }, { type: 'text' }] }],
+  ]
+  for (const [label, replayState] of cases) {
+    const { adapter, sent } = messagesAdapter(() => messagesStream('ok'))
+    const history: Message = {
+      id: messageId(), role: 'assistant',
+      source: { kind: 'model', provider: 'commandcode', model: 'claude-opus-4-8', replayState: replayState as never },
+      content: [{ type: 'reasoning', text: 'weighing options' }, { type: 'text', text: 'answer' }],
+    }
+    await collect(adapter.stream({ provider: 'commandcode', model: 'claude-opus-4-8', messages: [userMessage('hi'), history] }))
+    const assistant = (sent()[0]!.messages as WireMessage[])[1]!
+    assert.deepEqual(assistant.content, [
+      { type: 'text', text: 'answer' },
+    ], label)
+  }
+})
+
+test('Messages keeps a redacted thinking block and replays it as redacted_thinking', async () => {
+  // Anthropic redacts thinking under its safety rules and returns an opaque
+  // encrypted payload instead of text. `@earendil-works/pi-ai`
+  // `anthropic-messages` shows a marker and replays the payload as
+  // `redacted_thinking`; this mirrors that branch exactly.
+  const { adapter, sent } = messagesAdapter(() => new Response([
+    messagesFrame('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'redacted_thinking', data: 'opaque-encrypted-payload' } }),
+    messagesFrame('content_block_stop', { type: 'content_block_stop', index: 0 }),
+    messagesFrame('content_block_start', { type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } }),
+    messagesFrame('content_block_delta', { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'ok' } }),
+    messagesFrame('content_block_stop', { type: 'content_block_stop', index: 1 }),
+    messagesFrame('message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { input_tokens: 5, output_tokens: 2 } }),
+    messagesFrame('message_stop', { type: 'message_stop' }),
+  ].join(''), { status: 200, headers: { 'content-type': 'text/event-stream' } }))
+
+  const chunks = await collect(adapter.stream({ provider: 'commandcode', model: 'claude-opus-4-8', messages: [userMessage('hi')] }))
+  const assembly = assembleChunks(chunks)
+  // The marker keeps the Think row from being empty; the payload is not text.
+  assert.deepEqual(assembly.blocks(), [
+    { type: 'reasoning', text: '[Reasoning redacted]' },
+    { type: 'text', text: 'ok' },
+  ])
+  assert.deepEqual(assembly.replayState?.blocks, [
+    { type: 'reasoning', signature: 'opaque-encrypted-payload', redacted: true },
+    { type: 'text' },
+  ])
+
+  const history: Message = {
+    id: messageId(), role: 'assistant',
+    source: { kind: 'model', provider: 'commandcode', model: 'claude-opus-4-8', replayState: assembly.replayState },
+    content: [{ type: 'reasoning', text: '[Reasoning redacted]' }, { type: 'text', text: 'ok' }],
+  }
+  await collect(adapter.stream({ provider: 'commandcode', model: 'claude-opus-4-8', messages: [userMessage('hi'), history] }))
+  // The first request carried only the user turn; the history rides the second.
+  const assistant = (sent()[1]!.messages as WireMessage[])[1]!
+  // Not `thinking`: the encrypted payload is not signed thinking text.
+  assert.deepEqual(assistant.content, [
+    { type: 'redacted_thinking', data: 'opaque-encrypted-payload' },
+    { type: 'text', text: 'ok' },
+  ])
+})
+
+test('Messages omits a redacted block with no payload', async () => {
+  const { adapter, sent } = messagesAdapter(() => messagesStream('ok'))
+  const history: Message = {
+    id: messageId(), role: 'assistant',
+    source: {
+      kind: 'model', provider: 'commandcode', model: 'claude-opus-4-8',
+      replayState: {
+        response: { protocol: 'messages', headers: {} },
+        // `redacted` without a payload cannot be replayed as either wire shape.
+        blocks: [{ type: 'reasoning', redacted: true }, { type: 'text' }],
+      },
+    },
+    content: [{ type: 'reasoning', text: '[Reasoning redacted]' }, { type: 'text', text: 'ok' }],
+  }
+  await collect(adapter.stream({ provider: 'commandcode', model: 'claude-opus-4-8', messages: [userMessage('hi'), history] }))
+  const assistant = (sent()[0]!.messages as WireMessage[])[1]!
+  // The payload IS the redacted content, so a payload-less entry has nothing
+  // to preserve. Its stored text is the `[Reasoning redacted]` display marker,
+  // and replaying that marker as assistant prose would fabricate history.
+  assert.deepEqual(assistant.content, [
+    { type: 'text', text: 'ok' },
+  ])
+})
+
+for (const protocol of ['cli', 'openai'] as const) {
+  test(`${protocol}: a placeholder-only reasoning block never opens a Think row`, async () => {
+    const events = protocol === 'cli'
+      ? [
+          { type: 'reasoning-start' },
+          { type: 'reasoning-delta', text: '"' },
+          { type: 'reasoning-delta', text: ' "' },
+          { type: 'reasoning-end' },
+          { type: 'text-delta', text: 'ok' },
+          { type: 'finish', finishReason: 'stop' },
+        ]
+      : [
+          { choices: [{ delta: { reasoning_content: '"' } }] },
+          { choices: [{ delta: { reasoning_content: ' "' } }] },
+          { choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] },
+        ]
+    const adapter = makeAdapter({
+      options: () => ({ ...OPENAI_OPTIONS(), protocol }),
+      fetchImpl: fetchReturning(200, events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''), { 'content-type': 'text/event-stream' }),
+    })
+    const chunks = await collect(adapter.stream({ provider: 'commandcode', model: 'm', messages: [userMessage('hi')] }))
+    assert.equal(chunks.some((chunk) => chunk.type === 'block-start' && chunk.blockType === 'reasoning'), false)
+    assert.equal(chunks.some((chunk) => chunk.type === 'reasoning-delta'), false)
+    assert.deepEqual(assembleChunks(chunks).blocks(), [{ type: 'text', text: 'ok' }])
+  })
+
+  test(`${protocol}: a discarded placeholder does not prefix the next reasoning block`, async () => {
+    const events = protocol === 'cli'
+      ? [
+          { type: 'reasoning-start' },
+          { type: 'reasoning-delta', text: '"' },
+          { type: 'reasoning-delta', text: ' "' },
+          { type: 'reasoning-end' },
+          { type: 'reasoning-start' },
+          { type: 'reasoning-delta', text: 'real reasoning' },
+          { type: 'reasoning-end' },
+          { type: 'text-delta', text: 'ok' },
+          { type: 'finish', finishReason: 'stop' },
+        ]
+      : [
+          { choices: [{ delta: { reasoning_content: '"' } }] },
+          { choices: [{ delta: { reasoning_content: ' "' } }] },
+          { choices: [{ delta: { reasoning_content: 'real reasoning' } }] },
+          { choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] },
+        ]
+    const adapter = makeAdapter({
+      options: () => ({ ...OPENAI_OPTIONS(), protocol }),
+      fetchImpl: fetchReturning(200, events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''), { 'content-type': 'text/event-stream' }),
+    })
+    const chunks = await collect(adapter.stream({ provider: 'commandcode', model: 'm', messages: [userMessage('hi')] }))
+    const reasoning = chunks.filter((chunk) => chunk.type === 'reasoning-delta').map((chunk) => chunk.text).join('')
+    assert.equal(reasoning, 'real reasoning')
+    assert.deepEqual(assembleChunks(chunks).blocks(), [
+      { type: 'reasoning', text: 'real reasoning' },
+      { type: 'text', text: 'ok' },
+    ])
+  })
+}
 
 test('a tool-result image rides inside tool_result on Messages, with no extra user turn', async () => {
   const { adapter, sent } = messagesAdapter(() => messagesStream('ok'), {
@@ -6289,7 +6786,7 @@ test('stream() wraps a network-level fetch failure as TRANSPORT with the cause c
     (err: unknown) => {
       const e = err as { code?: string; message?: string; cause?: unknown }
       return e.code === 'TRANSPORT'
-        && /alpha\/generate failed: fetch failed: connect ECONNREFUSED 127\.0\.0\.1:443/.test(e.message ?? '')
+        && /v1\/generate failed: fetch failed: connect ECONNREFUSED 127\.0\.0\.1:443/.test(e.message ?? '')
         && /请求连接失败/.test(e.message ?? '')
         && e.cause === cause
     },
@@ -6727,6 +7224,54 @@ test('listModels({ catalogNames: true }) serves the upstream name verbatim (issu
   assert.equal(picker[0]!.name, 'My Flash')
 })
 
+test('listModels() and resolveModel() disambiguate a free twin that shares the catalog name (issue #149)', async () => {
+  const catalog = {
+    object: 'list',
+    data: [
+      { id: 'meta/muse-ember-1.1', name: 'Muse Ember 1.1', context_length: 1048576 },
+      { id: 'meta/muse-ember-1.1:free', name: 'Muse Ember 1.1', context_length: 1048576 },
+    ],
+  }
+  const make = (opts: { names?: Record<string, string>; visibleModels?: string[] } = {}) =>
+    makeAdapter({
+      fetchImpl: fetchReturning(200, JSON.stringify(catalog)),
+      options: () => ({
+        apiBase: DEFAULT_API_BASE, workingDir: '/tmp', modelsCachePath: '',
+        requestTimeoutMs: 1000, streamIdleTimeoutMs: 1000,
+        filterModelsByPlan: false,
+        ...(opts.names === undefined ? {} : { modelNames: opts.names }),
+        ...(opts.visibleModels === undefined ? {} : { visibleModels: opts.visibleModels }),
+      }),
+    })
+
+  const adapter = make()
+  const picker = new Map((await adapter.listModels('commandcode', { unfiltered: true })).map((m) => [m.id, m.name]))
+  assert.equal(picker.get('meta/muse-ember-1.1'), 'Muse Ember 1.1 (CC)')
+  assert.equal(picker.get('meta/muse-ember-1.1:free'), 'Muse Ember 1.1 (Free) (CC)')
+
+  // 设置页编辑器与模型分析走 `catalogNames`：同一套区分后缀，只是没有 (CC)。
+  const editors = new Map((await adapter.listModels('commandcode', { unfiltered: true, catalogNames: true })).map((m) => [m.id, m.name]))
+  assert.equal(editors.get('meta/muse-ember-1.1'), 'Muse Ember 1.1')
+  assert.equal(editors.get('meta/muse-ember-1.1:free'), 'Muse Ember 1.1 (Free)')
+
+  // `resolveModel()` 热缓存与冷启动都与选择器保持一致。
+  assert.equal((await adapter.resolveModel('commandcode', 'meta/muse-ember-1.1')).name, 'Muse Ember 1.1 (CC)')
+  assert.equal((await adapter.resolveModel('commandcode', 'meta/muse-ember-1.1:free')).name, 'Muse Ember 1.1 (Free) (CC)')
+  const cold = make()
+  assert.equal((await cold.resolveModel('commandcode', 'meta/muse-ember-1.1:free')).name, 'Muse Ember 1.1 (Free) (CC)')
+
+  // 隐藏其中一个同名行，不会让另一行改名（按全量目录消歧）。
+  const filtered = await make({ visibleModels: ['meta/muse-ember-1.1:free'] }).listModels('commandcode')
+  assert.deepEqual(filtered.map((m) => [m.id, m.name]), [['meta/muse-ember-1.1:free', 'Muse Ember 1.1 (Free) (CC)']])
+
+  // 自定义显示名仍按用户原文输出（issue #121）。
+  const overridden = make({ names: { 'meta/muse-ember-1.1:free': 'Muse Ember 1.1 Free' } })
+  const overriddenPicker = new Map((await overridden.listModels('commandcode', { unfiltered: true })).map((m) => [m.id, m.name]))
+  assert.equal(overriddenPicker.get('meta/muse-ember-1.1:free'), 'Muse Ember 1.1 Free')
+  assert.equal(overriddenPicker.get('meta/muse-ember-1.1'), 'Muse Ember 1.1 (CC)')
+  assert.equal((await overridden.resolveModel('commandcode', 'meta/muse-ember-1.1:free')).name, 'Muse Ember 1.1 Free')
+})
+
 test('resolveModel() applies the same override; unknown models keep the bare id', async () => {
   const catalog = {
     object: 'list',
@@ -6851,6 +7396,63 @@ test('resolveModel() exposes reasoning efforts only for known models', async () 
   assert.equal(without.reasoning, undefined)
 })
 
+test('resolveModel() advertises the SubQ Savant 1.4 effort picker on both ids', async () => {
+  // The user-reported bug: the host builds the effort picker only from
+  // `resolveModel().reasoning`, so a model missing from the snapshot gets no
+  // selector even though `?view=client` serves `reasoningEfforts`. A dedicated
+  // cache path keeps this free of any on-disk catalog.
+  const cachePath = join(tmpdir(), `cc-efforts-${process.pid}-${Date.now()}.json`)
+  try {
+    const adapter = makeAdapter({
+      fetchImpl: fetchReturning(200, JSON.stringify({ object: 'list', data: [] })),
+      options: () => ({
+        apiBase: 'https://api.commandcode.ai',
+        workingDir: '/tmp/project',
+        modelsCachePath: cachePath,
+        requestTimeoutMs: DEFAULT_REQUEST_TIMEOUT_MS,
+        streamIdleTimeoutMs: DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+      }),
+    })
+    // The paid row and its dated `:free` twin serve the same three levels in
+    // `?view=client`; both must reach the host, in catalog order.
+    for (const id of ['subquadratic/subq-savant-1.4', 'subquadratic/subq-savant-1.4:free']) {
+      const resolved = await adapter.resolveModel('commandcode', id)
+      assert.deepEqual(
+        resolved.reasoning?.efforts.map((effort) => effort.id),
+        ['low', 'high', 'max'],
+        `${id} must advertise its three selectable efforts`,
+      )
+      assert.deepEqual(resolved.reasoning?.efforts.map((effort) => effort.name), ['low', 'high', 'max'])
+    }
+  } finally {
+    rmSync(cachePath, { force: true })
+  }
+})
+
+test('resolveModel() returns no reasoning for a model with no selectable efforts', async () => {
+  const cachePath = join(tmpdir(), `cc-no-efforts-${process.pid}-${Date.now()}.json`)
+  try {
+    const adapter = makeAdapter({
+      fetchImpl: fetchReturning(200, JSON.stringify({ object: 'list', data: [] })),
+      options: () => ({
+        apiBase: 'https://api.commandcode.ai',
+        workingDir: '/tmp/project',
+        modelsCachePath: cachePath,
+        requestTimeoutMs: DEFAULT_REQUEST_TIMEOUT_MS,
+        streamIdleTimeoutMs: DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+      }),
+    })
+    // Flint 1.1 reasons automatically (`reasoning: true`) but the catalog serves
+    // `reasoningEfforts: null`, so the host must get NO effort picker: the field
+    // stays absent rather than an empty list.
+    const resolved = await adapter.resolveModel('commandcode', 'recursive/flint-v1.1:free')
+    assert.equal(resolved.reasoning, undefined)
+    assert.equal(Object.hasOwn(resolved, 'reasoning'), false)
+  } finally {
+    rmSync(cachePath, { force: true })
+  }
+})
+
 // ---------------------------------------------------------------------------
 // Small pure helpers
 // ---------------------------------------------------------------------------
@@ -6947,11 +7549,18 @@ test('known efforts snapshot covers the models the catalog advertises', () => {
   assert.deepEqual(KNOWN_EFFORTS['reflection/beam-contributor:free'], ['low', 'medium', 'high', 'xhigh', 'max'])
   assert.deepEqual(KNOWN_EFFORTS['thinkingmachines/inkling-2-small'], ['low', 'medium', 'high', 'max'])
   assert.deepEqual(KNOWN_EFFORTS['subquadratic/subq-savant-1.4'], ['low', 'high', 'max'])
+  assert.deepEqual(KNOWN_EFFORTS['subquadratic/subq-savant-1.4:free'], ['low', 'high', 'max'])
   assert.equal(KNOWN_EFFORTS['recursive/flint-v1.1:free'], undefined)
   assert.deepEqual(KNOWN_EFFORTS['xai/grok-4.7'], ['low', 'medium', 'high', 'xhigh'])
-  assert.ok(!KNOWN_EFFORTS['xiaomi/mimo-v2.6-flash'])
-  assert.ok(!KNOWN_EFFORTS['xiaomi/mimo-v2.6-pro'])
-  assert.ok(!KNOWN_EFFORTS['xiaomi/mimo-v2.6-pro-ultraspeed'])
+  // 2026-12-09 (command-code@1.96.1 sync): MiMo V2.6 Flash/Pro/Pro UltraSpeed
+  // gained `/effort off` (`["off", "high"]`), Crux Alpha entered with the same
+  // two-level set, and Muse Ember 1.1 (+ `:free`) joined with all five levels.
+  assert.deepEqual(KNOWN_EFFORTS['xiaomi/mimo-v2.6-flash'], ['off', 'high'])
+  assert.deepEqual(KNOWN_EFFORTS['xiaomi/mimo-v2.6-pro'], ['off', 'high'])
+  assert.deepEqual(KNOWN_EFFORTS['xiaomi/mimo-v2.6-pro-ultraspeed'], ['off', 'high'])
+  assert.deepEqual(KNOWN_EFFORTS['stealth/crux-alpha:free'], ['off', 'high'])
+  assert.deepEqual(KNOWN_EFFORTS['meta/muse-ember-1.1'], ['low', 'medium', 'high', 'xhigh', 'max'])
+  assert.deepEqual(KNOWN_EFFORTS['meta/muse-ember-1.1:free'], ['low', 'medium', 'high', 'xhigh', 'max'])
   // `stealth/space-bunny-alpha` (command-code@1.65.0, `max` added by 1.73.4)
   // was retired by command-code@1.74.3: the artifact ships the row as `hidden`
   // with no effort list, the catalog and pricing page dropped it, and the
@@ -7090,6 +7699,29 @@ test('known thinking snapshot covers reasoning models without effort levels', ()
   assert.ok(!KNOWN_THINKING_MODELS.has('xiaomi/mimo-v2.5'))
 })
 
+test('the effort snapshot only contains well-formed level lists', () => {
+  // Structural invariant instead of a captured-catalog pin: pinning all 135
+  // served rows would break on every upstream sync that adds a model. What
+  // must always hold here is that every row is a non-empty list of the level
+  // spellings the transports know, so `resolveModel()` never advertises a
+  // blank or invented level. Live levels come from the catalog view at
+  // runtime; this guards the snapshot fallback.
+  const knownLevels = new Set(['off', 'low', 'medium', 'high', 'xhigh', 'max'])
+  for (const [id, levels] of Object.entries(KNOWN_EFFORTS)) {
+    assert.ok(levels.length > 0, `${id} must not advertise an empty list`)
+    assert.equal(new Set(levels).size, levels.length, `${id} must not repeat a level`)
+    for (const level of levels) assert.ok(knownLevels.has(level), `${id} publishes unknown level ${JSON.stringify(level)}`)
+  }
+})
+
+test('the effort and automatic-thinking snapshots stay disjoint', () => {
+  // KNOWN_EFFORTS is for selectable levels, KNOWN_THINKING_MODELS for models
+  // that think automatically with no selectable levels. An id in both would
+  // advertise a picker and an auto-reasoning model at once.
+  const overlap = [...KNOWN_THINKING_MODELS].filter((id) => KNOWN_EFFORTS[id] !== undefined)
+  assert.deepEqual(overlap, [])
+})
+
 test('Messages-only snapshot covers the Claude family and stays forward-compatible', () => {
   // Ids measured 2026-09-16 by posting every catalog model to `/provider/v1/chat/completions` and recording which refused with "must be called via /provider/v1/messages".
   for (const id of [
@@ -7182,9 +7814,14 @@ test('known image models snapshot has stable anchor entries', () => {
   // Space Bunny Alpha on 2026-10-06 — so neither may linger in the Vision set.
   assert.ok(!KNOWN_IMAGE_MODELS.has('stealth/pixel-canary'))
   assert.ok(!KNOWN_IMAGE_MODELS.has('stealth/space-bunny-alpha'))
-  // The MiMo V2.6 family does not reason (docs: "Text input, Vision"); only its
-  // Vision capability is snapshotted.
+  // The MiMo V2.6 family now carries selectable efforts (`["off", "high"]`),
+  // so it stays out of `KNOWN_THINKING_MODELS` (automatic-reasoning only).
   assert.ok(!KNOWN_THINKING_MODELS.has('xiaomi/mimo-v2.6-pro'))
+  // 2026-12-09 (command-code@1.96.1 + catalog sync): Vision rows.
+  assert.ok(KNOWN_IMAGE_MODELS.has('stealth/crux-alpha:free'))
+  assert.ok(KNOWN_IMAGE_MODELS.has('meta/muse-ember-1.1'))
+  assert.ok(KNOWN_IMAGE_MODELS.has('meta/muse-ember-1.1:free'))
+  assert.ok(KNOWN_IMAGE_MODELS.has('subquadratic/subq-savant-1.4:free'))
   // 2026-10-24: inputModalities ["text","image"] in the live catalog, and both
   // the pricing page and the models docs page label the row Vision.
   assert.ok(KNOWN_IMAGE_MODELS.has('moonshotai/Kimi-K3.1-Pro'))
@@ -7349,6 +7986,11 @@ test('known plan snapshot tiers models by the official plan pages', () => {
   assert.equal(KNOWN_PLANS['thinkingmachines/inkling-2-small'], 'go')
   assert.equal(KNOWN_PLANS['reflection/beam-contributor:free'], 'go')
   assert.equal(KNOWN_PLANS['subquadratic/subq-savant-1.4'], 'go')
+  // 2026-12-09 (command-code@1.96.1 + catalog sync): all four new ids start at Go.
+  assert.equal(KNOWN_PLANS['stealth/crux-alpha:free'], 'go')
+  assert.equal(KNOWN_PLANS['meta/muse-ember-1.1'], 'go')
+  assert.equal(KNOWN_PLANS['meta/muse-ember-1.1:free'], 'go')
+  assert.equal(KNOWN_PLANS['subquadratic/subq-savant-1.4:free'], 'go')
   // 2026-11-18 (1.89.3 sync): Hy4 is Go on catalog, artifact registry row and
   // pricing availability alike; the OpenAI 6.2 pair splits the tiers its
   // predecessors held — Sol at Pro, Astra at Provider.
@@ -7441,6 +8083,25 @@ test('known deals snapshot has anchors and expiry-aware labels', () => {
   assert.equal(KNOWN_DEALS['stealth/glyph-cluster:free']?.free, true)
   assert.equal(KNOWN_DEALS['stealth/glyph-cluster:free']?.expiresAt, undefined)
   assert.equal(isFreeModel('stealth/glyph-cluster:free'), true)
+  // 2026-12-09 (command-code@1.96.1 + catalog sync): Crux Alpha is undated
+  // FREE; Muse Ember 1.1 `:free` runs through 2026-12-15T00:00:00Z; SubQ
+  // Savant 1.4 reverted to regular paid rates while its new `:free` twin runs
+  // through 2026-12-13T00:00:00Z.
+  assert.equal(KNOWN_DEALS['stealth/crux-alpha:free']?.label, 'FREE')
+  assert.equal(KNOWN_DEALS['stealth/crux-alpha:free']?.free, true)
+  assert.equal(KNOWN_DEALS['stealth/crux-alpha:free']?.expiresAt, undefined)
+  assert.equal(isFreeModel('stealth/crux-alpha:free'), true)
+  assert.equal(KNOWN_DEALS['meta/muse-ember-1.1'], undefined)
+  assert.equal(KNOWN_DEALS['meta/muse-ember-1.1:free']?.label, 'FREE')
+  assert.equal(KNOWN_DEALS['meta/muse-ember-1.1:free']?.free, true)
+  assert.equal(KNOWN_DEALS['meta/muse-ember-1.1:free']?.expiresAt, '2026-12-15T00:00:00Z')
+  assert.equal(isFreeModel('meta/muse-ember-1.1:free'), true)
+  assert.equal(KNOWN_DEALS['subquadratic/subq-savant-1.4'], undefined)
+  assert.equal(isFreeModel('subquadratic/subq-savant-1.4'), false)
+  assert.equal(KNOWN_DEALS['subquadratic/subq-savant-1.4:free']?.label, 'FREE')
+  assert.equal(KNOWN_DEALS['subquadratic/subq-savant-1.4:free']?.free, true)
+  assert.equal(KNOWN_DEALS['subquadratic/subq-savant-1.4:free']?.expiresAt, '2026-12-13T00:00:00Z')
+  assert.equal(isFreeModel('subquadratic/subq-savant-1.4:free'), true)
   // GPT-6.1 Sol (command-code@1.71.0) ships at full price with no promotion.
   assert.equal(KNOWN_DEALS['gpt-6.1-sol'], undefined)
   // The pricing page still embeds an already-expired (2026-06-22)
@@ -7484,6 +8145,11 @@ test('dealLabel() hides a deal after its expiry date', () => {
   assert.equal(dealLabel('claude-sonnet-5'), undefined)
   // Gemini 3.7 Flash's deal was retired: no label at any time.
   assert.equal(dealLabel('google/gemini-3.7-flash', Date.parse('2026-12-31T12:00:00Z')), undefined)
+  // Dated free promos hide on their exact UTC expiry boundary.
+  assert.equal(dealLabel('subquadratic/subq-savant-1.4:free', Date.parse('2026-12-12T23:59:59Z')), 'FREE')
+  assert.equal(dealLabel('subquadratic/subq-savant-1.4:free', Date.parse('2026-12-13T00:00:00Z')), undefined)
+  assert.equal(dealLabel('meta/muse-ember-1.1:free', Date.parse('2026-12-14T23:59:59Z')), 'FREE')
+  assert.equal(dealLabel('meta/muse-ember-1.1:free', Date.parse('2026-12-15T00:00:00Z')), undefined)
 })
 
 test('formatContext() renders compact human sizes', () => {
@@ -7674,7 +8340,7 @@ test('CLI version and API base constants are stable', () => {
   // record — what each upstream version added and what was re-verified unchanged — lives
   // in CHANGELOG.md (whose newest published entry may lag the pinned constant); this
   // assertion pins the constant only.
-  assert.equal(COMMAND_CODE_CLI_VERSION, '1.94.0')
+  assert.equal(COMMAND_CODE_CLI_VERSION, '1.96.1')
   assert.equal(DEFAULT_API_BASE, 'https://api.commandcode.ai')
 })
 
@@ -7809,19 +8475,19 @@ test('stream() rotates past an invalid-credential account (401)', async () => {
     },
   })
   await collect(adapter.stream({ provider: 'commandcode', model: 'm', messages: [userMessage('hi')] }))
-  // key-1 gets a 401 on chat, is confirmed revoked via /alpha/whoami, then rotates to key-2.
+  // key-1 gets a 401 on chat, is confirmed revoked via /v1/whoami, then rotates to key-2.
   assert.deepEqual(calls.map((call) => call.key), ['key-1', 'key-1', 'key-2'])
   assert.deepEqual(rotated, [['key-1', 'invalid-credential']])
 })
 
-test('stream() downgrades transient 401 to unavailable when /alpha/whoami confirms key is still alive', async () => {
+test('stream() downgrades transient 401 to unavailable when /v1/whoami confirms key is still alive', async () => {
   const calls: Array<{ url: string; key: string }> = []
   const fetchImpl: typeof fetch = async (input, init) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
     const auth = new Headers(init?.headers).get('authorization') ?? ''
     const key = auth.replace(/^Bearer\s+/i, '')
     calls.push({ url, key })
-    if (url.endsWith('/alpha/whoami') && key === 'key-1') {
+    if (url.endsWith('/v1/whoami') && key === 'key-1') {
       return new Response(JSON.stringify({ user: { id: 'u1' } }), { status: 200, headers: { 'content-type': 'application/json' } })
     }
     if (key === 'key-1') {
@@ -7840,7 +8506,7 @@ test('stream() downgrades transient 401 to unavailable when /alpha/whoami confir
   })
   await collect(adapter.stream({ provider: 'commandcode', model: 'm', messages: [userMessage('hi')] }))
   assert.deepEqual(rotated, [['key-1', 'unavailable']])
-  assert.equal(calls.some((call) => call.url.endsWith('/alpha/whoami') && call.key === 'key-1'), true)
+  assert.equal(calls.some((call) => call.url.endsWith('/v1/whoami') && call.key === 'key-1'), true)
 })
 
 test('stream() strips surrogate tool patterns on all models and inlines non-root $ref only for Google models', async () => {
@@ -8142,7 +8808,7 @@ for (const protocol of ['cli', 'openai', 'messages'] as const) {
         assert.doesNotMatch(actual.message, /private|含私密输入|<script>|b{81}/u)
         return true
       })
-      assert.deepEqual(paths, [protocol === 'cli' ? '/alpha/generate' : protocol === 'messages' ? '/provider/v1/messages' : '/provider/v1/chat/completions'])
+      assert.deepEqual(paths, [protocol === 'cli' ? '/v1/generate' : protocol === 'messages' ? '/provider/v1/messages' : '/provider/v1/chat/completions'])
     }
   })
 }
@@ -8184,7 +8850,7 @@ test('Messages 的权限拒绝回退 CLI 直连，CLI 成功后正常收流', as
   })
   const chunks = await collect(adapter.stream({ provider: 'commandcode', model: 'claude-haiku-5-5', messages: [userMessage('hi')] }))
   assert.ok(chunks.length > 0)
-  assert.deepEqual(paths, ['/provider/v1/messages', '/alpha/generate'])
+  assert.deepEqual(paths, ['/provider/v1/messages', '/v1/generate'])
 })
 
 test('回退后 CLI 仍失败：以 CLI 结果为主并保留反代拒绝标识', async () => {
@@ -8209,7 +8875,7 @@ test('回退后 CLI 仍失败：以 CLI 结果为主并保留反代拒绝标识'
     assert.doesNotMatch(actual.message, /Authentication failed|cli still refused/u)
     return true
   })
-  assert.deepEqual(paths, ['/provider/v1/messages', '/alpha/generate'])
+  assert.deepEqual(paths, ['/provider/v1/messages', '/v1/generate'])
 })
 
 test('Messages 端点的其它 403 拒绝不回退 CLI', async () => {
@@ -8257,7 +8923,7 @@ test('Messages 的权限回退不写入协议缓存，也不影响同账号其�
       if (path === '/provider/v1/messages') {
         return new Response(JSON.stringify({ error: { type: 'permission_error' } }), { status: 403 })
       }
-      return new Response(path === '/alpha/generate'
+      return new Response(path === '/v1/generate'
         ? FINISH_STREAM
         : 'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
     }) as typeof fetch,
@@ -8269,8 +8935,8 @@ test('Messages 的权限回退不写入协议缓存，也不影响同账号其�
   // 同账号的 GPT 路由照旧走 Provider API，没有被 Claude 的拒绝拖走。
   await collect(adapter.stream({ provider: 'commandcode', model: 'gpt-5.6-sol', messages: [userMessage('hi')] }))
   assert.deepEqual(paths, [
-    '/provider/v1/messages', '/alpha/generate',
-    '/provider/v1/messages', '/alpha/generate',
+    '/provider/v1/messages', '/v1/generate',
+    '/provider/v1/messages', '/v1/generate',
     '/provider/v1/chat/completions',
   ])
 })
@@ -8301,7 +8967,7 @@ test('账号轮换后的错误不继承上一账号的权限拒绝注记', async
     assert.doesNotMatch(actual.message, /已回退 CLI 直连/u)
     return true
   })
-  assert.deepEqual(paths, ['/provider/v1/messages:key-1', '/alpha/generate:key-1', '/alpha/whoami:key-1', '/provider/v1/messages:key-2'])
+  assert.deepEqual(paths, ['/provider/v1/messages:key-1', '/v1/generate:key-1', '/v1/whoami:key-1', '/provider/v1/messages:key-2'])
 })
 
 test('stream() does not blame an account for a 5xx that carries no window-limit code', async () => {
@@ -8492,7 +9158,7 @@ const WEEKLY_RESET = Date.now() + 4 * 24 * 60 * 60 * 1000
 
 test('probeWindowLimits() reports the five-hour window when it is the only one exceeded', async () => {
   const { fetchImpl } = fetchRouting({
-    '/alpha/billing/credits': {
+    '/v1/billing/credits': {
       status: 200,
       body: {
         windowLimits: {
@@ -8513,7 +9179,7 @@ test('probeWindowLimits() treats an exhausted weekly quota as limiting while the
   // again.
   const weeklyReset = WEEKLY_RESET
   const { fetchImpl } = fetchRouting({
-    '/alpha/billing/credits': {
+    '/v1/billing/credits': {
       status: 200,
       body: {
         windowLimits: {
@@ -8531,7 +9197,7 @@ test('probeWindowLimits() treats an exhausted weekly quota as limiting while the
 
 test('probeWindowLimits() reports the latest reset when every window is exceeded', async () => {
   const { fetchImpl } = fetchRouting({
-    '/alpha/billing/credits': {
+    '/v1/billing/credits': {
       status: 200,
       body: {
         windowLimits: {
@@ -8547,7 +9213,7 @@ test('probeWindowLimits() reports the latest reset when every window is exceeded
 
 test('probeWindowLimits() reports a clear account when no window is exceeded', async () => {
   const { fetchImpl } = fetchRouting({
-    '/alpha/billing/credits': {
+    '/v1/billing/credits': {
       status: 200,
       body: {
         windowLimits: {
@@ -8565,7 +9231,7 @@ test('probeWindowLimits() uses a weekly-only payload', async () => {
   // The endpoint need not publish both windows; a report of one is still an
   // answer, and the other simply does not constrain the account.
   const { fetchImpl } = fetchRouting({
-    '/alpha/billing/credits': {
+    '/v1/billing/credits': {
       status: 200,
       body: { windowLimits: { weekly: { used: 6, cap: 6, exceeded: true, resetAt: WEEKLY_RESET } } },
     },
@@ -8687,34 +9353,45 @@ test('stream() drops a Retry-After above the policy cap so normal mode keeps ret
 test('getUsage() 固定组织范围并等订阅账期，再读取官方汇总', async () => {
   const start = '2026-09-30T16:00:00.000Z'
   const end = '2026-10-31T16:00:00.000Z'
+  const todayStart = '2026-10-15T16:00:00.000Z'
   const orgId = 'org /+&测试'
   const calls: URL[] = []
   let subscriptionRead = false
   const adapter = makeAdapter({ fetchImpl: (async (input) => {
     const url = new URL(String(input))
     calls.push(url)
-    if (url.pathname === '/alpha/whoami') return Response.json({ user: { id: 'u1', name: 'A', userName: 'a' }, org: { id: orgId } })
+    if (url.pathname === '/v1/whoami') return Response.json({ user: { id: 'u1', name: 'A', userName: 'a' }, org: { id: orgId } })
     assert.equal(url.searchParams.get('orgId'), orgId)
-    if (url.pathname === '/alpha/billing/credits') return Response.json({ credits: { monthlyCredits: 20, purchasedCredits: 0, freeCredits: 0 } })
-    if (url.pathname === '/alpha/billing/subscriptions') {
+    if (url.pathname === '/v1/billing/credits') return Response.json({ credits: { monthlyCredits: 20, purchasedCredits: 0, freeCredits: 0 } })
+    if (url.pathname === '/v1/billing/subscriptions') {
       await new Promise(resolve => setTimeout(resolve, 5))
       subscriptionRead = true
       return Response.json({ data: { planId: 'individual-pro', status: 'active', currentPeriodStart: start, currentPeriodEnd: end } })
     }
-    assert.equal(url.pathname, '/alpha/usage/summary')
+    assert.equal(url.pathname, '/v1/usage/summary')
     assert.equal(subscriptionRead, true)
-    assert.equal(url.searchParams.get('since'), start)
+    const since = url.searchParams.get('since')
+    if (since === todayStart) {
+      return Response.json({ totalCount: 3, completedCount: 3, failedCount: 0, totalCost: 0.42, totalCredits: 0.42, totalTokensIn: 500_000, totalTokensOut: 12_000, successRate: 100, periodBasis: 'billing-period', periodStart: todayStart })
+    }
+    assert.equal(since, start)
     return Response.json({ totalCount: 7, completedCount: 5, failedCount: 2, totalCost: 1.25, periodBasis: 'billing-period', periodStart: start })
   }) as typeof fetch })
-  const report = await adapter.getUsage('user_test_key')
+  const report = await adapter.getUsage('user_test_key', undefined, { todaySince: todayStart })
   assert.equal(report.failures.length, 0)
-  assert.equal(calls.length, 4)
-  assert.equal(calls[0]?.pathname, '/alpha/whoami')
-  assert.equal(calls[3]?.pathname, '/alpha/usage/summary')
+  assert.equal(calls.length, 5)
+  assert.equal(calls[0]?.pathname, '/v1/whoami')
+  assert.equal(calls[3]?.pathname, '/v1/usage/summary')
+  assert.equal(calls[4]?.pathname, '/v1/usage/summary')
   assert.equal(report.plan?.currentPeriodStart, Date.parse(start))
   assert.equal(report.plan?.currentPeriodEnd, Date.parse(end))
   assert.equal(report.usage?.periodStart, Date.parse(start))
   assert.equal(report.usage?.totalCount, 7)
+  assert.equal(report.todayUsage?.periodStart, Date.parse(todayStart))
+  assert.equal(report.todayUsage?.totalCount, 3)
+  assert.equal(report.todayUsage?.totalCost, 0.42)
+  assert.equal(report.todayUsage?.totalTokensIn, 500_000)
+  assert.equal(report.todayUsage?.totalTokensOut, 12_000)
 })
 
 test('用量卡片与选择器共享同一份账户事实，但用量汇总必须每次重读', async () => {
@@ -8729,14 +9406,14 @@ test('用量卡片与选择器共享同一份账户事实，但用量汇总必�
   const adapter = makeAdapter({ fetchImpl: (async (input) => {
     const url = new URL(String(input))
     calls.push({ path: url.pathname, since: url.searchParams.get('since') })
-    if (url.pathname === '/alpha/whoami') return Response.json({ user: { id: 'u1' }, org: { id: 'org-1' } })
-    if (url.pathname === '/alpha/billing/subscriptions') {
+    if (url.pathname === '/v1/whoami') return Response.json({ user: { id: 'u1' }, org: { id: 'org-1' } })
+    if (url.pathname === '/v1/billing/subscriptions') {
       return Response.json({ data: { planId: 'individual-go', status: 'active', currentPeriodStart: 1000 } })
     }
-    if (url.pathname === '/alpha/billing/credits') {
+    if (url.pathname === '/v1/billing/credits') {
       return Response.json({ credits: { monthlyCredits: 5, purchasedCredits: 0, freeCredits: 0 } })
     }
-    assert.equal(url.pathname, '/alpha/usage/summary')
+    assert.equal(url.pathname, '/v1/usage/summary')
     // 每次都得是一次真实读取：数字变化必须能被看见。
     return Response.json({ totalCount: ++usageReads })
   }) as typeof fetch })
@@ -8744,32 +9421,32 @@ test('用量卡片与选择器共享同一份账户事实，但用量汇总必�
   assert.equal(first.usage?.totalCount, 1)
   assert.equal(first.plan?.name, 'Go')
   const afterCard = calls.length
-  assert.equal(afterCard, 4)
+  assert.equal(afterCard, 5)
   assert.deepEqual(calls.map((call) => call.path).sort(), [
-    '/alpha/billing/credits', '/alpha/billing/subscriptions', '/alpha/usage/summary', '/alpha/whoami',
+    '/v1/billing/credits', '/v1/billing/subscriptions', '/v1/usage/summary', '/v1/usage/summary', '/v1/whoami',
   ])
 
   // 选择器的套餐过滤：卡片刚读过的身份与订阅事实直接复用。
   await adapter.listModels('commandcode')
   const added = calls.slice(afterCard).map((call) => call.path)
-  assert.deepEqual(added, ['/provider/v1/models', '/alpha/billing/credits'],
-    'whoami 与 subscriptions 必须复用卡片那一份；credits 的 URL 带不带 orgId 取决于调用方，不是同一份记录')
+  assert.deepEqual(added, ['/provider/v1/models', '/provider/v1/models', '/v1/billing/credits'],
+    'whoami 与 subscriptions 必须复用卡片那一份；credits 的 URL 带不带 orgId 取决于调用方，不是同一份记录；目录读取包含路由视图与能力视图两次请求')
 
   // 卡片再刷新：身份与套餐事实可以复用，用量汇总必须重新发出。
   const second = await adapter.getUsage('user_test_key')
-  assert.equal(second.usage?.totalCount, 2, '用量汇总不能回放上一次的响应')
-  const usageCalls = calls.filter((call) => call.path === '/alpha/usage/summary')
-  assert.equal(usageCalls.length, 2)
+  assert.equal(second.usage?.totalCount, 3, '用量汇总不能回放上一次的响应')
+  const usageCalls = calls.filter((call) => call.path === '/v1/usage/summary')
+  assert.equal(usageCalls.length, 4)
 })
 
 test('getUsage() resolves the display quota model against this account’s plan', async () => {
   const fetchImpl = (async (input: RequestInfo | URL) => {
     const url = new URL(String(input))
-    if (url.pathname === '/alpha/whoami') return Response.json({ user: { id: 'u1' }, org: { id: 'org1' } })
-    if (url.pathname === '/alpha/billing/subscriptions') {
+    if (url.pathname === '/v1/whoami') return Response.json({ user: { id: 'u1' }, org: { id: 'org1' } })
+    if (url.pathname === '/v1/billing/subscriptions') {
       return Response.json({ data: { planId: 'individual-goat', status: 'active' } })
     }
-    if (url.pathname === '/alpha/billing/credits') return Response.json({ credits: { monthlyCredits: 10 } })
+    if (url.pathname === '/v1/billing/credits') return Response.json({ credits: { monthlyCredits: 10 } })
     return Response.json({ totalCount: 1 })
   }) as typeof fetch
   const base = {
@@ -8795,11 +9472,11 @@ test('getUsage() resolves the display quota model against this account’s plan'
     options: () => ({ ...base, quotaModel: 'deepseek/deepseek-v4.1-flash' }),
     fetchImpl: (async (input: RequestInfo | URL) => {
       const url = new URL(String(input))
-      if (url.pathname === '/alpha/whoami') return Response.json({ user: { id: 'u1' }, org: { id: 'org1' } })
-      if (url.pathname === '/alpha/billing/subscriptions') {
+      if (url.pathname === '/v1/whoami') return Response.json({ user: { id: 'u1' }, org: { id: 'org1' } })
+      if (url.pathname === '/v1/billing/subscriptions') {
         return Response.json({ data: { planId: 'individual-max', status: 'active' } })
       }
-      if (url.pathname === '/alpha/billing/credits') return Response.json({ credits: { monthlyCredits: 10 } })
+      if (url.pathname === '/v1/billing/credits') return Response.json({ credits: { monthlyCredits: 10 } })
       return Response.json({ totalCount: 1 })
     }) as typeof fetch,
   })
@@ -8813,11 +9490,11 @@ test('getUsage() resolves the display quota model against this account’s plan'
     options: () => ({ ...base, quotaModel: 'deepseek/deepseek-v4.1-flash' }),
     fetchImpl: (async (input: RequestInfo | URL) => {
       const url = new URL(String(input))
-      if (url.pathname === '/alpha/whoami') return Response.json({ user: { id: 'u1' }, org: { id: 'org1' } })
-      if (url.pathname === '/alpha/billing/subscriptions') {
+      if (url.pathname === '/v1/whoami') return Response.json({ user: { id: 'u1' }, org: { id: 'org1' } })
+      if (url.pathname === '/v1/billing/subscriptions') {
         return Response.json({ data: { planId: 'teams-pro', status: 'active' } })
       }
-      if (url.pathname === '/alpha/billing/credits') return Response.json({ credits: { monthlyCredits: 10 } })
+      if (url.pathname === '/v1/billing/credits') return Response.json({ credits: { monthlyCredits: 10 } })
       return Response.json({ totalCount: 1 })
     }) as typeof fetch,
   })
@@ -8828,57 +9505,95 @@ test('getUsage() resolves the display quota model against this account’s plan'
 
 test('getUsage() 个人账号使用毫秒账期，不附带组织参数或重算自然月', async () => {
   const start = Date.parse('2026-09-19T10:15:00Z')
+  const todayStart = '2026-09-25T16:00:00.000Z'
   const adapter = makeAdapter({ fetchImpl: (async input => {
     const url = new URL(String(input))
     assert.equal(url.searchParams.has('orgId'), false)
-    if (url.pathname === '/alpha/whoami') return Response.json({ user: { id: 'u1' }, org: null })
-    if (url.pathname === '/alpha/billing/subscriptions') return Response.json({ data: { currentPeriodStart: start } })
-    if (url.pathname === '/alpha/billing/credits') return Response.json({ credits: { monthlyCredits: 0 } })
+    if (url.pathname === '/v1/whoami') return Response.json({ user: { id: 'u1' }, org: null })
+    if (url.pathname === '/v1/billing/subscriptions') return Response.json({ data: { currentPeriodStart: start } })
+    if (url.pathname === '/v1/billing/credits') return Response.json({ credits: { monthlyCredits: 0 } })
+    if (url.searchParams.get('since') === todayStart) {
+      // 服务端忽略 since 并回显不同起点时，绝不能把整月数据误标为今日用量。
+      return Response.json({ totalCount: 99, totalCost: 88, periodStart: '2026-09-20T00:00:00Z', periodBasis: 'billing-period' })
+    }
     assert.equal(url.searchParams.get('since'), String(start))
     // 统计范围只认服务端返回值，不把请求的 since 填充成确认事实。
     return Response.json({ periodStart: '2026-09-20T00:00:00Z', periodBasis: 'custom' })
   }) as typeof fetch })
-  const report = await adapter.getUsage('user_test_key')
+  const report = await adapter.getUsage('user_test_key', undefined, { todaySince: todayStart })
   assert.equal(report.plan?.currentPeriodStart, start)
   assert.equal(report.usage?.periodStart, Date.parse('2026-09-20T00:00:00Z'))
   assert.equal(report.usage?.periodBasis, 'custom')
+  assert.equal(report.todayUsage, undefined, 'periodStart 与今日零点不一致时必须丢弃今日汇总')
 })
 
 test('getUsage() 订阅失败仍按同一组织读取汇总，不编造账期', async () => {
+  const todayStart = '2026-10-15T16:00:00.000Z'
   const adapter = makeAdapter({ fetchImpl: (async input => {
     const url = new URL(String(input))
-    if (url.pathname === '/alpha/whoami') return Response.json({ org: { id: 'org-1' } })
+    if (url.pathname === '/v1/whoami') return Response.json({ org: { id: 'org-1' } })
     assert.equal(url.searchParams.get('orgId'), 'org-1')
-    if (url.pathname === '/alpha/billing/subscriptions') return new Response('{}', { status: 503 })
-    if (url.pathname === '/alpha/billing/credits') return Response.json({ credits: { monthlyCredits: 10, planId: 'individual-go' } })
+    if (url.pathname === '/v1/billing/subscriptions') return new Response('{}', { status: 503 })
+    if (url.pathname === '/v1/billing/credits') return Response.json({ credits: { monthlyCredits: 10, planId: 'individual-go' } })
+    if (url.searchParams.get('since') === todayStart) {
+      return Response.json({ totalCount: 1, totalCost: 0.05, periodStart: todayStart })
+    }
     assert.equal(url.searchParams.has('since'), false)
     return Response.json({ totalCount: 3 })
   }) as typeof fetch })
-  const report = await adapter.getUsage('user_test_key')
+  const report = await adapter.getUsage('user_test_key', undefined, { todaySince: todayStart })
   assert.equal(report.blocked, undefined)
   assert.equal(report.failures.length, 1)
   assert.equal(report.usage?.totalCount, 3)
   assert.equal(report.usage?.periodBasis, 'unreported')
   assert.equal(report.usage?.periodStart, undefined)
+  assert.equal(report.todayUsage?.totalCount, 1)
+  assert.equal(report.todayUsage?.totalCost, 0.05)
   assert.equal(report.plan?.currentPeriodStart, undefined)
   assert.equal(report.plan?.name, 'Go')
 })
 
 test('getUsage() 缺失或无效账期不传 since，不把未知统计起点变成零', async () => {
+  const todayStart = '2026-10-15T16:00:00.000Z'
   for (const start of [undefined, null, '', '不是日期', 0, -1, 9e99]) {
     const adapter = makeAdapter({ fetchImpl: (async input => {
       const url = new URL(String(input))
-      if (url.pathname === '/alpha/whoami') return Response.json({ user: { id: 'u1' } })
-      if (url.pathname === '/alpha/billing/subscriptions') return Response.json({ data: { currentPeriodStart: start } })
-      if (url.pathname === '/alpha/billing/credits') return Response.json({})
+      if (url.pathname === '/v1/whoami') return Response.json({ user: { id: 'u1' } })
+      if (url.pathname === '/v1/billing/subscriptions') return Response.json({ data: { currentPeriodStart: start } })
+      if (url.pathname === '/v1/billing/credits') return Response.json({})
+      if (url.searchParams.get('since') === todayStart) return Response.json({ periodStart: start })
       assert.equal(url.searchParams.has('since'), false)
       return Response.json({ periodStart: start })
     }) as typeof fetch })
-    const report = await adapter.getUsage('user_test_key')
+    const report = await adapter.getUsage('user_test_key', undefined, { todaySince: todayStart })
     assert.equal(report.failures.length, 0)
     assert.equal(Object.hasOwn(report.usage!, 'periodStart'), false)
+    assert.equal(report.todayUsage, undefined)
     assert.equal(Object.hasOwn(report.plan!, 'currentPeriodStart'), false)
   }
+})
+
+test('getUsage() 今日汇总独立降级，且仅接受 UTC Z 格式的自定义 todaySince', async () => {
+  const seenTodaySince: string[] = []
+  const adapter = makeAdapter({ fetchImpl: (async input => {
+    const url = new URL(String(input))
+    if (url.pathname === '/v1/whoami') return Response.json({ user: { id: 'u1' } })
+    if (url.pathname === '/v1/billing/subscriptions') return Response.json({ data: { planId: 'individual-pro', status: 'active' } })
+    if (url.pathname === '/v1/billing/credits') return Response.json({ credits: { monthlyCredits: 10, purchasedCredits: 0, freeCredits: 0 } })
+    const since = url.searchParams.get('since')
+    if (since !== null) {
+      seenTodaySince.push(since)
+      return new Response('unavailable', { status: 503 })
+    }
+    return Response.json({ totalCount: 12, totalCost: 2.5 })
+  }) as typeof fetch })
+  // 非 Z 结尾偏移字符串必须被拒绝并退回本地零点的 UTC ISO 字符串。
+  const report = await adapter.getUsage('user_test_key', undefined, { todaySince: '2026-10-15T00:00:00+08:00' })
+  assert.equal(report.blocked, undefined)
+  assert.equal(report.usage?.totalCount, 12)
+  assert.equal(report.todayUsage, undefined)
+  assert.equal(report.failures.length, 1)
+  assert.ok(seenTodaySince.length >= 1 && seenTodaySince.every((value) => value.endsWith('Z')))
 })
 
 test('getUsage() classifies an all-401 run as an invalid key', async () => {
@@ -8887,7 +9602,7 @@ test('getUsage() classifies an all-401 run as an invalid key', async () => {
   assert.equal(report.blocked, 'invalid-key')
   assert.equal(report.account, undefined)
   assert.equal(report.usage, undefined)
-  assert.equal(report.failures.length, 4)
+  assert.equal(report.failures.length, 5)
 })
 
 test('getUsage() classifies an all-5xx run as service unavailable', async () => {
@@ -8907,8 +9622,8 @@ test('getUsage() classifies an all-transport-failure run as network', async () =
   // The endpoint messages ARE the diagnosis: one 'network' verdict also covers
   // an unparseable API base and a per-request timeout, so the card renders
   // these rather than only the generic "check your connection" hint.
-  assert.equal(report.failures.length, 4)
-  assert.match(report.failures[0] ?? '', /^\/alpha\/whoami: fetch failed；目标 https:\/\/api\.commandcode\.ai$/)
+  assert.equal(report.failures.length, 5)
+  assert.match(report.failures[0] ?? '', /^\/v1\/whoami: fetch failed；目标 https:\/\/api\.commandcode\.ai$/)
 })
 
 test('getUsage() names the transport cause when nothing answers the port', async () => {
@@ -8920,7 +9635,7 @@ test('getUsage() names the transport cause when nothing answers the port', async
   })
   const report = await adapter.getUsage('user_test_key')
   assert.equal(report.blocked, 'network')
-  assert.equal(report.failures.length, 4)
+  assert.equal(report.failures.length, 5)
   for (const failure of report.failures) {
     // 反代换端口/未启动与 API 故障的区别就在这一句里：原因 + 目标主机:端口。
     assert.match(failure, /；连接被拒绝（ECONNREFUSED）；目标 https:\/\/api\.commandcode\.ai$/)
@@ -8932,11 +9647,11 @@ test('getUsage() asks for identity encoding when a host would otherwise pass raw
   const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = new URL(String(input)).pathname
     calls.push(path)
-    const body = path === '/alpha/whoami'
+    const body = path === '/v1/whoami'
       ? { user: { id: 'u1', name: 'A', userName: 'a' } }
-      : path === '/alpha/usage/summary'
+      : path === '/v1/usage/summary'
         ? { totalCount: 1, totalCost: 0, successRate: 100, completedCount: 1, failedCount: 0, totalTokensIn: 1, totalTokensOut: 1, totalCredits: 0, periodBasis: 'billing-period' }
-        : path === '/alpha/billing/credits'
+        : path === '/v1/billing/credits'
           ? { credits: { monthlyCredits: 5, purchasedCredits: 0, freeCredits: 0 } }
           : { data: { planId: 'individual-go', status: 'active' } }
     const json = JSON.stringify(body)
@@ -8949,7 +9664,7 @@ test('getUsage() asks for identity encoding when a host would otherwise pass raw
   assert.equal(report.account?.name, 'A')
   assert.equal(report.plan?.name, 'Go')
   assert.equal(report.failures.length, 0)
-  assert.deepEqual(calls.sort(), ['/alpha/billing/credits', '/alpha/billing/subscriptions', '/alpha/usage/summary', '/alpha/whoami'])
+  assert.deepEqual(calls.sort(), ['/v1/billing/credits', '/v1/billing/subscriptions', '/v1/usage/summary', '/v1/usage/summary', '/v1/whoami'])
 })
 
 test('getUsage() classifies HTTP 200 with unreadable bodies as invalid-response', async () => {
@@ -8959,7 +9674,7 @@ test('getUsage() classifies HTTP 200 with unreadable bodies as invalid-response'
   })
   const report = await adapter.getUsage('user_test_key')
   assert.equal(report.blocked, 'invalid-response')
-  assert.equal(report.failures.length, 4)
+  assert.equal(report.failures.length, 5)
   assert.ok(report.failures.every((failure) => failure.includes('HTTP 200') && failure.includes('结构化数据解析失败')))
 })
 
@@ -8976,7 +9691,7 @@ test('getUsage() distinguishes an interrupted HTTP 200 body and preserves safe c
   })
   const report = await adapter.getUsage('user_test_key')
   assert.equal(report.blocked, 'invalid-response')
-  assert.equal(report.failures.length, 4)
+  assert.equal(report.failures.length, 5)
   for (const failure of report.failures) {
     assert.match(failure, /HTTP 200.*响应正文读取中断/)
     assert.match(failure, /TypeError.*ECONNRESET/)
@@ -9002,7 +9717,7 @@ test('getUsage() reports a body timeout after HTTP 200 without blaming JSON pars
     const report = await adapter.getUsage('user_test_key')
     assert.ok(Date.now() - started < 2_000)
     assert.equal(report.blocked, 'invalid-response')
-    assert.equal(report.failures.length, 4)
+    assert.equal(report.failures.length, 5)
     assert.ok(report.failures.every((failure) => /HTTP 200.*读取响应正文超时.*TimeoutError/.test(failure)))
     assert.ok(report.failures.every((failure) => !failure.includes('SyntaxError')))
   } finally {
@@ -9114,23 +9829,23 @@ test('getUsage() holds the account endpoints to the connection request budget, n
   const elapsed = Date.now() - started
   assert.ok(elapsed < 2_000, `the account fetch honored requestTimeoutMs (took ${elapsed}ms)`)
   assert.equal(report.blocked, 'network')
-  assert.equal(report.failures.length, 4)
+  assert.equal(report.failures.length, 5)
 })
 
 test('getUsage() leaves partial failures unclassified', async () => {
   // whoami answers; the rest fail — the report carries identity data, so the
   // card keeps its degraded per-endpoint view instead of a blocked banner.
   const { fetchImpl } = fetchRouting({
-    '/alpha/whoami': { status: 200, body: { user: { id: 'u1', name: 'n', userName: 'un' }, org: { id: 'org1' } } },
-    '/alpha/usage/summary': { status: 500, body: 'boom' },
-    '/alpha/billing/credits': { status: 500, body: 'boom' },
-    '/alpha/billing/subscriptions': { status: 500, body: 'boom' },
+    '/v1/whoami': { status: 200, body: { user: { id: 'u1', name: 'n', userName: 'un' }, org: { id: 'org1' } } },
+    '/v1/usage/summary': { status: 500, body: 'boom' },
+    '/v1/billing/credits': { status: 500, body: 'boom' },
+    '/v1/billing/subscriptions': { status: 500, body: 'boom' },
   })
   const adapter = makeAdapter({ fetchImpl })
   const report = await adapter.getUsage('user_test_key')
   assert.equal(report.blocked, undefined)
   assert.notEqual(report.account, undefined)
-  assert.equal(report.failures.length, 3)
+  assert.equal(report.failures.length, 4)
 })
 
 // Terminal events are not proof that the model produced a usable answer.
@@ -9373,7 +10088,7 @@ async function generateFailure(
 }
 
 test('a CLI-route header timeout blames the gateway, and says a bigger budget will not help', async () => {
-  // `/alpha/generate` answers headers itself (measured: 2.1 s for a 1.6 MB
+  // `/v1/generate` answers headers itself (measured: 2.1 s for a 1.6 MB
   // body), so silence there is the gateway never answering — not the size of
   // the conversation. The old wording sent issue #67's reporter to their proxy.
   const adapter = makeAdapter({
@@ -9626,7 +10341,7 @@ test('降级后换账号重新选择协议，且三次尝试均进入耗时摘�
     }) as typeof fetch,
   })
   await collect(adapter.stream({ provider: 'commandcode', model: 'm', messages: [userMessage('private-user-text')] }))
-  assert.deepEqual(paths, ['/provider/v1/chat/completions', '/alpha/generate', '/provider/v1/chat/completions'])
+  assert.deepEqual(paths, ['/provider/v1/chat/completions', '/v1/generate', '/provider/v1/chat/completions'])
   assert.equal(bodies[0]?.model, 'm')
   assert.ok(bodies[1]?.params)
   assert.equal(bodies[2]?.model, 'm')
@@ -9727,7 +10442,15 @@ test('目录刷新合并并发等待，单个调用取消不会影响其他调�
   let release!: (response: Response) => void
   const adapter = makeAdapter({
     options: () => ({ ...OPENAI_OPTIONS(), modelsCachePath: path }),
-    fetchImpl: (() => { calls++; return new Promise<Response>((resolve) => { release = resolve }) }) as typeof fetch,
+    fetchImpl: ((input: RequestInfo | URL) => {
+      calls++
+      // The routing list is the one the test holds open; the capability view
+      // that follows it answers immediately so the merged refresh can finish.
+      if (String(input).endsWith('?view=client')) {
+        return Promise.resolve(new Response(JSON.stringify({ object: 'list', data: [{ id: 'm', reasoningEfforts: ['low', 'high'] }] })))
+      }
+      return new Promise<Response>((resolve) => { release = resolve })
+    }) as typeof fetch,
   })
   const controller = new AbortController()
   const cancelled = adapter.resolveModel('commandcode', 'm', controller.signal)
@@ -9737,8 +10460,11 @@ test('目录刷新合并并发等待，单个调用取消不会影响其他调�
   await rejected
   release(new Response(JSON.stringify({ object: 'list', data: [{ id: 'm', name: 'm', context_length: 1000 }] })))
   assert.equal((await listing).length, 1)
+  // The capability view reached the row: the gateway's own levels, not the snapshot.
+  const resolved = await adapter.resolveModel('commandcode', 'm')
+  assert.deepEqual(resolved.reasoning?.efforts.map((effort) => effort.id), ['low', 'high'])
   await adapter.listModels('commandcode', { unfiltered: true })
-  assert.equal(calls, 1)
+  assert.equal(calls, 2)
 })
 
 test('目录有效期到期或网关地址变化后重新获取', async (t) => {
@@ -9755,15 +10481,22 @@ test('目录有效期到期或网关地址变化后重新获取', async (t) => {
       return new Response(JSON.stringify({ object: 'list', data: [{ id: base, name: base, context_length: 1000 }] }))
     }) as typeof fetch,
   })
+  // Each refresh reads the routing list plus the capability view, so a refresh
+  // that happened costs two calls; TTL and gateway changes are judged on that.
+  // A TTL-expired read still answers from the warm rows and refreshes behind the
+  // caller, so drain the microtask queue before counting.
+  const settled = () => new Promise<void>((resolve) => { setImmediate(resolve) })
   await adapter.listModels('commandcode', { unfiltered: true })
-  await adapter.listModels('commandcode', { unfiltered: true })
-  assert.equal(calls, 1)
-  now += 5 * 60_000 + 1
   await adapter.listModels('commandcode', { unfiltered: true })
   assert.equal(calls, 2)
+  now += 5 * 60_000 + 1
+  await adapter.listModels('commandcode', { unfiltered: true })
+  await settled()
+  assert.equal(calls, 4)
   base = 'https://second.invalid'
   assert.equal((await adapter.listModels('commandcode', { unfiltered: true }))[0]?.id, base)
-  assert.equal(calls, 3)
+  await settled()
+  assert.equal(calls, 6)
 })
 
 test('every new-arrival model carries an output ceiling or is left to runtime learning', () => {
@@ -9910,16 +10643,16 @@ test('getUsage() 对 5xx 重试一次：第二次成功就不把瞬时故障写�
   let whoamiCalls = 0
   const adapter = makeAdapter({ fetchImpl: (async (input) => {
     const url = new URL(String(input))
-    if (url.pathname === '/alpha/whoami') {
+    if (url.pathname === '/v1/whoami') {
       whoamiCalls += 1
       if (whoamiCalls === 1) return new Response('{}', { status: 503 })
       return Response.json({ user: { id: 'u1' }, org: null })
     }
-    if (url.pathname === '/alpha/billing/credits') return Response.json({ credits: { monthlyCredits: 5 } })
-    if (url.pathname === '/alpha/billing/subscriptions') {
+    if (url.pathname === '/v1/billing/credits') return Response.json({ credits: { monthlyCredits: 5 } })
+    if (url.pathname === '/v1/billing/subscriptions') {
       return Response.json({ data: { planId: 'individual-go', status: 'active' } })
     }
-    assert.equal(url.pathname, '/alpha/usage/summary')
+    assert.equal(url.pathname, '/v1/usage/summary')
     return Response.json({ totalCount: 3 })
   }) as typeof fetch })
   const report = await adapter.getUsage('user_test_key')
@@ -9933,12 +10666,12 @@ test('getUsage() 不对 4xx 重试：失效密钥只答一次', async () => {
   let whoamiCalls = 0
   const adapter = makeAdapter({ fetchImpl: (async (input) => {
     const url = new URL(String(input))
-    if (url.pathname === '/alpha/whoami') {
+    if (url.pathname === '/v1/whoami') {
       whoamiCalls += 1
       return new Response('{}', { status: 401 })
     }
-    if (url.pathname === '/alpha/billing/credits') return Response.json({ credits: { monthlyCredits: 5 } })
-    if (url.pathname === '/alpha/billing/subscriptions') return Response.json({ data: {} })
+    if (url.pathname === '/v1/billing/credits') return Response.json({ credits: { monthlyCredits: 5 } })
+    if (url.pathname === '/v1/billing/subscriptions') return Response.json({ data: {} })
     return Response.json({ totalCount: 0 })
   }) as typeof fetch })
   const report = await adapter.getUsage('user_test_key')
@@ -9951,13 +10684,13 @@ test('getUsage() 对传输失败重试一次，第二次成功即恢复', async 
   let whoamiCalls = 0
   const adapter = makeAdapter({ fetchImpl: (async (input) => {
     const url = new URL(String(input))
-    if (url.pathname === '/alpha/whoami') {
+    if (url.pathname === '/v1/whoami') {
       whoamiCalls += 1
       if (whoamiCalls === 1) throw new TypeError('fetch failed')
       return Response.json({ user: { id: 'u1' }, org: null })
     }
-    if (url.pathname === '/alpha/billing/credits') return Response.json({ credits: { monthlyCredits: 5 } })
-    if (url.pathname === '/alpha/billing/subscriptions') return Response.json({ data: {} })
+    if (url.pathname === '/v1/billing/credits') return Response.json({ credits: { monthlyCredits: 5 } })
+    if (url.pathname === '/v1/billing/subscriptions') return Response.json({ data: {} })
     return Response.json({ totalCount: 1 })
   }) as typeof fetch })
   const report = await adapter.getUsage('user_test_key')
@@ -9969,17 +10702,186 @@ test('getUsage() 对超时不重试：调用方预算已经花完，再发一次
   let whoamiCalls = 0
   const adapter = makeAdapter({ fetchImpl: (async (input) => {
     const url = new URL(String(input))
-    if (url.pathname === '/alpha/whoami') {
+    if (url.pathname === '/v1/whoami') {
       whoamiCalls += 1
       const timeout = new Error('The operation was aborted due to timeout')
       timeout.name = 'TimeoutError'
       throw timeout
     }
-    if (url.pathname === '/alpha/billing/credits') return Response.json({ credits: { monthlyCredits: 5 } })
-    if (url.pathname === '/alpha/billing/subscriptions') return Response.json({ data: {} })
+    if (url.pathname === '/v1/billing/credits') return Response.json({ credits: { monthlyCredits: 5 } })
+    if (url.pathname === '/v1/billing/subscriptions') return Response.json({ data: {} })
     return Response.json({ totalCount: 0 })
   }) as typeof fetch })
   const report = await adapter.getUsage('user_test_key')
   assert.equal(whoamiCalls, 1, '超时不重试')
   assert.equal(report.failures.length, 1)
+})
+
+test('目录服务端公布的 effort 列表直接进入 resolveModel()，快照不再是唯一来源', async () => {
+  // The reported gap: the host builds the effort picker from resolveModel()
+  // alone, and that used to read only the hand-synced snapshot. A model the
+  // gateway serves levels for must get its picker even when the snapshot has
+  // no row for it (a catalog-first arrival), and the gateway's exact list wins
+  // over a stale snapshot row.
+  const cachePath = join(tmpdir(), `cc-live-efforts-${process.pid}-${Date.now()}.json`)
+  try {
+    const routing = {
+      object: 'list',
+      data: [
+        { id: 'catalog-first/model', name: 'Catalog First', context_length: 1_000_000 },
+        { id: 'subquadratic/subq-savant-1.4:free', name: 'SubQ Savant 1.4', context_length: 4_194_304 },
+        { id: 'no-levels/model', name: 'No Levels', context_length: 1_000_000 },
+      ],
+    }
+    const client = {
+      object: 'list',
+      data: [
+        { id: 'catalog-first/model', reasoningEfforts: ['medium', 'high'] },
+        // The snapshot says low/high/max; the gateway now says two of them.
+        { id: 'subquadratic/subq-savant-1.4:free', reasoningEfforts: ['low', 'max'] },
+        { id: 'no-levels/model', reasoningEfforts: null },
+        // Retired hidden row the routing view does not list: never offered.
+        { id: 'retired/model', hidden: true, reasoningEfforts: ['max'] },
+      ],
+    }
+    const adapter = makeAdapter({
+      fetchImpl: (async (input: RequestInfo | URL) => {
+        const url = String(input)
+        return Response.json(url.endsWith('?view=client') ? client : routing)
+      }) as typeof fetch,
+      options: () => ({
+        apiBase: 'https://api.commandcode.ai',
+        workingDir: '/tmp/project',
+        modelsCachePath: cachePath,
+        requestTimeoutMs: DEFAULT_REQUEST_TIMEOUT_MS,
+        streamIdleTimeoutMs: DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+      }),
+    })
+    const levels = async (id: string) => (await adapter.resolveModel('commandcode', id)).reasoning?.efforts.map((effort) => effort.id)
+    assert.deepEqual(await levels('catalog-first/model'), ['medium', 'high'], 'a catalog-first model gets its picker')
+    assert.deepEqual(await levels('subquadratic/subq-savant-1.4:free'), ['low', 'max'], 'the gateway list wins over the snapshot')
+    assert.equal(await levels('no-levels/model'), undefined, 'an explicit null advertises no picker')
+    assert.equal(await levels('retired/model'), undefined, 'a hidden row the routing view omits is never offered')
+  } finally {
+    rmSync(cachePath, { force: true })
+  }
+})
+
+test('能力视图读取失败时 effort 回落到快照，目录本身照常可用', async () => {
+  const cachePath = join(tmpdir(), `cc-efforts-fallback-${process.pid}-${Date.now()}.json`)
+  try {
+    const adapter = makeAdapter({
+      fetchImpl: (async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.endsWith('?view=client')) return new Response('boom', { status: 500 })
+        return Response.json({ object: 'list', data: [{ id: 'subquadratic/subq-savant-1.4:free', name: 'SubQ Savant 1.4', context_length: 4_194_304 }] })
+      }) as typeof fetch,
+      options: () => ({
+        apiBase: 'https://api.commandcode.ai',
+        workingDir: '/tmp/project',
+        modelsCachePath: cachePath,
+        requestTimeoutMs: DEFAULT_REQUEST_TIMEOUT_MS,
+        streamIdleTimeoutMs: DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+      }),
+    })
+    const models = await adapter.listModels('commandcode', { unfiltered: true })
+    assert.equal(models.length, 1)
+    assert.deepEqual((await adapter.resolveModel('commandcode', 'subquadratic/subq-savant-1.4:free')).reasoning?.efforts.map((effort) => effort.id), ['low', 'high', 'max'])
+  } finally {
+    rmSync(cachePath, { force: true })
+  }
+})
+
+test('服务端公布 effort 的模型才会把该档位发到线上', async () => {
+  // The picker is only half the contract: a level must also reach the wire.
+  // `catalog-first/model` has no snapshot row, so before the capability view it
+  // could neither be offered nor sent.
+  const cachePath = join(tmpdir(), `cc-efforts-wire-${process.pid}-${Date.now()}.json`)
+  try {
+    const sent: Array<Record<string, unknown>> = []
+    const adapter = makeAdapter({
+      fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        if (url.endsWith('?view=client')) return Response.json({ object: 'list', data: [{ id: 'catalog-first/model', reasoningEfforts: ['low', 'high'] }] })
+        if (url.endsWith('/provider/v1/models')) return Response.json({ object: 'list', data: [{ id: 'catalog-first/model', name: 'Catalog First', context_length: 1_000_000 }] })
+        sent.push(JSON.parse(String(init?.body)) as Record<string, unknown>)
+        return new Response('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+      }) as typeof fetch,
+      options: () => ({
+        apiBase: 'https://api.commandcode.ai',
+        workingDir: '/tmp/project',
+        modelsCachePath: cachePath,
+        protocol: 'openai' as const,
+        requestTimeoutMs: DEFAULT_REQUEST_TIMEOUT_MS,
+        streamIdleTimeoutMs: DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+      }),
+    })
+    const send = async (reasoningEffort: string) => collect(adapter.stream({
+      provider: 'commandcode', model: 'catalog-first/model', reasoningEffort: ReasoningEffortId(reasoningEffort), messages: [userMessage('hi')],
+    }))
+    // The host resolves the model before it sends a turn, which is what warms the
+    // catalog; the request path itself only reads the local snapshot.
+    await adapter.resolveModel('commandcode', 'catalog-first/model')
+    await send('high')
+    await send('medium')
+    assert.equal(sent[0]?.reasoning_effort, 'high', 'a served level reaches the wire')
+    assert.equal(sent[1]?.reasoning_effort, undefined, 'an unserved level is still dropped')
+  } finally {
+    rmSync(cachePath, { force: true })
+  }
+})
+
+test('#144: an explicitly empty gateway list overrides the snapshot for the replay placeholder', async () => {
+  // Review item on PR #153: `resolveModel()` and `effortOnWire()` honor an
+  // explicit `reasoningEfforts: null`/`[]` from the gateway, so the replay
+  // gate must answer the same way. Falling back to `KNOWN_EFFORTS` here would
+  // synthesize a reasoning part for a model the gateway no longer lists as
+  // effort-capable, disagreeing with the picker on the same turn.
+  const cachePath = join(tmpdir(), `cc-live-null-${process.pid}-${Date.now()}.json`)
+  try {
+    let capturedBody: Record<string, unknown> | undefined
+    const adapter = makeAdapter({
+      fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        if (url.endsWith('?view=client')) {
+          return Response.json({ object: 'list', data: [{ id: 'deepseek/deepseek-v4.1-flash', reasoningEfforts: null }] })
+        }
+        if (url.endsWith('/provider/v1/models')) {
+          return Response.json({ object: 'list', data: [{ id: 'deepseek/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash', context_length: 1_000_000 }] })
+        }
+        capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>
+        return new Response('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }) as typeof fetch,
+      options: () => ({
+        apiBase: 'https://api.commandcode.ai',
+        workingDir: '/tmp/project',
+        modelsCachePath: cachePath,
+        requestTimeoutMs: DEFAULT_REQUEST_TIMEOUT_MS,
+        streamIdleTimeoutMs: DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+        protocol: 'openai' as const,
+      }),
+    })
+    // Warm the catalog the way the host does before a turn.
+    await adapter.resolveModel('commandcode', 'deepseek/deepseek-v4.1-flash')
+    await collect(adapter.stream({
+      provider: 'commandcode',
+      model: 'deepseek/deepseek-v4.1-flash',
+      messages: [
+        userMessage('hi'),
+        {
+          id: messageId(),
+          role: 'assistant',
+          content: [{ type: 'text', text: 'answered before' }],
+          source: { kind: 'model', provider: 'commandcode', model: 'm' },
+        },
+        userMessage('go on'),
+      ],
+    }))
+    const wireMessages = capturedBody!.messages as Record<string, unknown>[]
+    const assistant = wireMessages.find((m) => m.role === 'assistant')!
+    assert.equal(assistant.reasoning_content, undefined, 'the explicit null must win over the snapshot row')
+    assert.equal(assistant.content, 'answered before')
+  } finally {
+    rmSync(cachePath, { force: true })
+  }
 })

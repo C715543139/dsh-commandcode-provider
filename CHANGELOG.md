@@ -4,6 +4,100 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.20.1] - 2026-12-14
+
+### Fixed
+
+- **The settings page stops drawing ghost account rows after an account is added or removed, and stops reading a lost request as a conclusion.** The account card composes two snapshots — the settings document and the usage report — and the report could be one write behind: a report row whose reference name no longer existed in the document was still rendered, with no controls to act on it. Rows are now reconciled against the document before they are shown (literal `account-N` entries and the currently pinned account still survive), a confirmed delete drops that account from the retained report immediately and then re-reads to correct the remaining fields, and a failed `describe` retries with bounded backoff instead of trusting the stale document it already held. The page also re-reads the document on every open, so a change made on another surface appears without a reload.
+- **A refresh that is already in flight no longer swallows the next one.** Explicit refresh requests now queue exactly one resend while the current request runs, so the numbers after a manual refresh reflect the click that asked for them.
+- **Enrollment survives a lost or rejected `begin`, a stalled status poll and a dropped observation stream.** When the `begin` answer is lost or rejected, the client reconciles by id against the host rather than failing the flow; a failing status poll no longer stalls the panel forever (after 20 attempts the panel unlocks with the error retained instead of staying disabled), and a disconnected observation stream reads the host's real conclusion instead of assuming the worst.
+- **A pending naming record no longer deletes the credential it was about to name.** The host retries the registration when it collides with a concurrent save, and a record left in `pending` *after* the credential was written is recovered as awaiting-a-name — previously it was treated as awaiting-cleanup, which removed the key that had just been stored. Settings conflicts are detected by the wire's `settings/conflict` code instead of grepping for a string the message does not contain, and rename/delete write one path at a time so a whole-table write-back can no longer wipe literal keys the network layer had already redacted.
+
+### Changed
+
+- **The sidebar quota card leads with what is left.** The card shows the remaining amount at full size with today's spend one size down beside it, and keeps tokens in the hover panel — the row no longer competes for the right edge, and an account whose billing balance has not arrived still gets today's spend rather than losing the row entirely.
+- **Sixteen tests cover the paths above** — account-card rendering, settings writes, usage refresh and enrollment — on top of the existing suite (1378 passing on the six declared engines).
+
+## [0.20.0] - 2026-12-12
+
+### Added
+
+- **DeepSeek Harness `0.3.0-alpha.1` support** ([#154](https://github.com/Mars-Sea/dsh-commandcode-provider/issues/154)). The plugin now installs and loads on the `alpha` channel alongside the `latest` line, so a `dsh` upgraded to `0.3.0-alpha.1` no longer rejects the bundle at the compatibility preflight. `engines.dsh` and `dsh.compatibility.dsh` accept `>=0.2.2-rc.1 <0.2.3-0 || >=0.3.0-alpha.1 <0.3.1-0`, every `@deepseek-ai/dsh-*` peer lists the exact six released engines it was verified against, and `dshReleases` records the same set. The matrix is now `0.2.2-rc.1` … `rc.5` plus `0.3.0-alpha.1` — the `0.2.3-alpha.*` builds stay rejected because they never shipped the projection and session-data APIs this plugin builds on.
+- **Admit the new `cordis` and `schemastery` peer ranges** ([#146](https://github.com/Mars-Sea/dsh-commandcode-provider/issues/146)). `0.3.0-alpha.1` moved its dependency line to `cordis@4.2.0-alpha.4` and `schemastery@3.20.0-alpha.4`, both of which sat outside the previously pinned peers and made a correct install look unsatisfiable. `cordis` is imported for types only, and the `schemastery` APIs this plugin calls (`object`/`string`/`number`/`boolean`/`array`/`dict`/`union`, `default`, `role`, `min`/`max`/`step`, `.volatile()`) were re-verified against the alpha build directly before widening the range rather than assumed compatible.
+
+### Changed
+
+- **Engine smoke tests cover the `0.3` line.** `scripts/verify-engine-load.mjs` and the release list in `tests/package.test.ts` now derive from the six-version matrix, and the runner asserts that `0.2.3-alpha.4` and `0.3.1-alpha.1` are *rejected* so a widened range cannot silently swallow an unverified engine.
+- **`tests/cost-projection.test.ts` runs against the real 0.3 Session layer again.** The registry-replay test mounted `SessionStore` from `@deepseek-ai/dsh-session`, which on 0.3 is a type-only library — the store moved to `@deepseek-ai/dsh-session-store`, a package the repo never declared. The suite had been green against a stale `0.2.3-alpha.2` lock, so the gap went unseen until the lock was re-resolved to a real `0.3.0-alpha.1`. The dependency is now declared, the test builds its Session through `ctx.sessionData` + `prepare`/`enter`/`announce`, and it asserts the same facts through `getProjections()` since `restore()`/`viewCheckpoint()` no longer exist. Its synthetic log also had to satisfy 0.3 event validation (`request/header` needs `reason`, `assistant/message` needs an identified `message` with a `model` source, a `stream` array and a top-level `surfaceOp`).
+
+### Fixed
+
+- **The reasoning-effort picker follows the gateway catalog** ([#153](https://github.com/Mars-Sea/dsh-commandcode-provider/pull/153)). The picker was built only from the hand-synced `KNOWN_EFFORTS` snapshot, while the routing catalog (`/provider/v1/models`) has carried no capability fields since `command-code@1.82.4`; a model the snapshot had not caught up with got no picker even though the gateway served its levels (reported for `subquadratic/subq-savant-1.4:free`). The adapter now reads `?view=client` — the view the official CLI resolves `getSupportedEfforts()` through — merges each listed row's `reasoningEfforts` into the routing catalog, and prefers the served levels over the snapshot in `resolveModel()`, in all three request bodies and in the reasoning-replay decision. An explicit `null` advertises no picker, an empty list omits `reasoning` entirely because the host refuses `[]`, and a failed capability read falls back to the snapshot exactly as before.
+- **Messages no longer replay a placeholder reasoning block, and signed thinking survives the round trip** ([#152](https://github.com/Mars-Sea/dsh-commandcode-provider/pull/152)). The transport stops fabricating reasoning for turns that have none, and preserves a genuinely signed `thinking` block across replay instead of discarding it.
+
+## [0.19.11] - 2026-12-10
+
+### Added
+
+- **Official today API usage & spend across every surface.** `CommandCodeAdapter.getUsage()` now fetches today-so-far spend, credits, token totals and request counts in parallel from `GET /v1/usage/summary?since=<local-midnight-UTC>` (verified live against `api.commandcode.ai`, which requires a `Z`-suffixed UTC ISO-8601 datetime). `report.todayUsage` is populated only when the server echoes the exact requested `periodStart`, degrading independently so a failure never hides billing-period data or mislabels monthly totals as today. The `commandcode/report` Remote accepts an optional strict `todaySince` parameter (defaulting to Host local midnight when omitted and automatically falling back to empty args against an un-restarted older Host). `/commandcode` also prints a bilingual Today section when confirmed.
+
+### Changed
+
+- **Redesign the sidebar quota card, center quota dashboard, and settings account card around today's usage.**
+  - **Sidebar footer card**: lifts today's dollar spend and compact token total into a crisp hero row above two slim 2-column window bars (remaining dollar details stay in the hover panel), keeping generous padding at ~80 px height. Clicking the card now opens **Settings → Command Code** directly via the `sidebar.settings` shell store (`openSection('commandcode')`), falling back to the center quota panel when that shell seam is absent.
+  - **Center quota panel**: replaces the 9–13 bordered tile grid with one 2-column editorial hero surface (usage spend/tokens with a **Today / Period** toggle on the left, monthly balance and bar on the right) over 2-column rolling windows.
+  - **Settings account card**: pairs monthly balance with a symmetric today/period spend hero formatted to two decimal places (`$0.00`, keeping 4-decimal exact spend on hover when non-zero) over 2-column rolling windows.
+
+## [0.19.10] - 2026-12-09
+
+### Fixed
+
+- **Disambiguate catalog models that share one display name** ([#149](https://github.com/Mars-Sea/dsh-commandcode-provider/issues/149), building on [#150](https://github.com/Mars-Sea/dsh-commandcode-provider/pull/150)). Upstream publishes both `meta/muse-ember-1.1` / `meta/muse-ember-1.1:free` under `"Muse Ember 1.1"` and `subquadratic/subq-savant-1.4` / `subquadratic/subq-savant-1.4:free` under `"SubQ Savant 1.4"`, which previously rendered two identical rows in the model picker. `disambiguatedModelNames()` now trims shared token prefixes and suffixes across each same-name group (with a raw-id fallback on exact token collisions) so paid rows keep their base names while `:free` twins show `(Free)` — e.g. `Muse Ember 1.1 (Free) (CC)`. Disambiguation runs against the whole catalog before plan/visibility filters and applies consistently across `listModels()` (both picker and `catalogNames: true` editor/analytics views) and `resolveModel()`, while custom `modelNames` overrides stay verbatim ([#121](https://github.com/Mars-Sea/dsh-commandcode-provider/issues/121)).
+- **Move the `FREE` promos from paid rows onto their dated `:free` twins** ([#149](https://github.com/Mars-Sea/dsh-commandcode-provider/issues/149), [#151](https://github.com/Mars-Sea/dsh-commandcode-provider/pull/151)). `subquadratic/subq-savant-1.4` reverted to regular paid rates (`$0.10 / $0.50 / $0.01`, no deal), while `subquadratic/subq-savant-1.4:free` (free until `2026-12-13T00:00:00Z`) and `meta/muse-ember-1.1:free` (free until `2026-12-15T00:00:00Z`) now carry the `FREE` badge and expiry bounds in `KNOWN_DEALS`.
+
+### Changed
+
+- **Sync with `command-code@1.96.1` and the 2026-12-09 live catalog.** No route, header or chat-body change. Add `["off", "high"]` selectable reasoning efforts to `xiaomi/mimo-v2.6-flash`, `xiaomi/mimo-v2.6-pro` and `xiaomi/mimo-v2.6-pro-ultraspeed`; add `stealth/crux-alpha:free` (Go, 1M context, text + image, `["off", "high"]`, non-ZDR, undated `FREE` preview); and register `meta/muse-ember-1.1`, `meta/muse-ember-1.1:free` and `subquadratic/subq-savant-1.4:free` across plans, efforts, vision, ZDR, output-token ceilings and vendored model prices.
+
+## [0.19.9] - 2026-12-08
+
+### Added
+
+- **Reject raw DSML tool-call markup that leaks into the reasoning block** ([#145](https://github.com/Mars-Sea/dsh-commandcode-provider/issues/145)). The shipped detector only read `assistantText` and carried a `!sawToolCall` gate, so the observed failure mode passed straight through: the model narrated a complete fake tool loop inside its thinking block and then emitted a clean Markdown report, leaving no markup in the answer text for the check to find. A `reasoning-delta` now trips the same detector as soon as the first tag arrives and aborts the stream with retryable `EMPTY_RESPONSE` — one reported turn had burned 258 KB of reasoning across 866 fabricated invocations, so waiting for `finish` meant paying for all of it. The reasoning path is deliberately NOT gated on `sawToolCall`: a partial leak still means the model believes it ran commands that never ran, which is the hallucination the check exists to stop. The end-of-stream check also reads the reasoning text now, and the error names the leaking channel.
+- **Expose `protocol` in the plugin config.** `'auto'` (the default, and what an absent value resolves to) keeps the shipped routing; `'openai'`, `'cli'` and `'messages'` force a transport. This is the escape hatch out of the Anthropic Messages translation layer when it misbehaves for reasons the plugin cannot fix. It relaxes routing, not safety: the leak detectors fire on every transport, so switching changes the failure mode, never whether a fabricated turn is rejected.
+
+### Fixed
+
+- **The sidebar quota card no longer disappears a couple of minutes after it appears.** `CommandCodeFooterEntry` returned `null` while the quota surface was hidden, and five hooks (three `useState`, a `useCallback`, a `useId`) sat BELOW that return. Hiding the card therefore dropped the hook count and showing it again raised it, so React threw #310 (`Rendered more hooks than during the previous render`); the slot shell contains that crash by dropping the entry, which is why the card vanished for good instead of blinking. The shared auto refresh re-rendered it every `PANEL_AUTO_REFRESH_MS` (2 min) until one render crossed the boundary. Every hook now runs before any early return. A new static guard in `tests/panel-render.test.ts` reads the component source and fails when a hook appears below an early return — `react-test-renderer` did not reproduce the crash (its `update()` stayed green on the buggy source), so a render-based regression test would have been a false green.
+- **Correct the record on Messages thinking signatures** ([#144](https://github.com/Mars-Sea/dsh-commandcode-provider/issues/144), [#145](https://github.com/Mars-Sea/dsh-commandcode-provider/issues/145)). The previous note claimed the endpoint answers `thinking.signature: Field required` for an unsigned `thinking` block. Re-measured 2026-12-08: all four spellings return HTTP 200 — unsigned, omitted, forged signature, and empty thinking with a blank signature. A codeword placed only inside an unsigned block never reaches the model (it could not repeat `BANANA77`; the identical marker in a `text` block was repeated back), so the block is silently discarded at the gateway. Dropping it client-side remains correct — sending it would only pretend the request carried reasoning the model will never see — but every comment now states the measured reason instead of the assumed 400.
+
+### Changed
+
+- **Sync with `command-code@1.96.0`** ("Go plan updates"). No route, header or chat-body change. Two catalog facts move: `subquadratic/subq-savant-1.4` becomes a 100%-off deal — `rates` are the promotional zeros and `listRates` keeps the `0.1 / 0.5 / 0.01` it reverts to, so a session priced after the free tier lapses no longer bills zero — and `amazon/ergo-1.0` stops publishing a cache-write rate. `stealth/tinsel-alpha:free` gains its bundle-level registry row, clearing the audit's single outstanding tinsel error.
+- **Fix the price generator's free-row parsing.** A row discounted to free renders each rate cell as a struck-through list price beside the word `Free` (`<s>$0.10</s><span>Free</span>`), and `plainText()` returned `"$0.10 Free"`: the money regex read the pre-discount figure as the live rate, the row no longer matched the free shape, and the generator dropped the model with no error. Free-ness is now judged on the cell's non-struck text. Separately, `command-code@1.96.0` stopped emitting estimator records for the free-deal models (Savant, Tinsel, Flint, Beam), so `subq-savant-1.4` is now hand-maintained in the vendored table and annotated as such.
+## [0.19.8] - 2026-12-06
+
+### Added
+
+- **Support DSH `0.2.3-alpha.4`.** Recorded as a verified engine in `dsh.compatibility.dshReleases` and in every `@deepseek-ai/dsh-*` peer disjunction, so `dsh plugin add` admits the plugin on that engine; the peer list also accepts the `@deepseek-ai/cordis@4.2.0-alpha.3` and `@deepseek-ai/schemastery@3.20.0-alpha.3` that ship with it. No plugin source changed: the release's breaking work is the Session-layer split (`dsh-session-store` / `dsh-session-data`), Cordis listener error isolation, the `models` Remote namespace, chat and session-panel slot changes, the pi-ai 1.8.0 catalog, and the client React row — the plugin touches none of those surfaces, and the full engine-load suite passes against the real alpha.4 host.
+
+### Changed
+
+- **Run the engine-load smoke on both sides of the Session-layer split.** `@deepseek-ai/dsh-session` stopped being a plugin in `0.2.3-alpha.4`, so the probes now mount `@deepseek-ai/dsh-session-store` and build Sessions through the data layer (`ArraySessionData` over `checkSessionLog`, then `sessions.prepare(data, { mode: 'create' })`); the reasoning-retry probe mounts an array-backed `ctx.sessionData` provider. Engines before the split keep the id/seed construction path, so the same script still covers every declared engine.
+- **Accept modules a Client row provides in the client require audit.** Since `0.2.3-alpha.4` the Web shell no longer seeds React: the `immediately` row `@deepseek-ai/dsh-client-ui-react` answers `react`, `react/jsx-runtime`, `react-dom` and `@tanstack/react-virtual` through the module table, and `PLATFORM_MODULES` still lists them. The audit reads each installed row's `provides:` registration instead of treating a missing shell seed as a missing module.
+
+## [0.19.7] - 2026-12-05
+
+### Added
+
+- **Move to the Command Code API's `/v1` routes.** `command-code@1.95.0` renamed every route the CLI calls from `/alpha/*` to `/v1/*` ("The CLI now calls the API at /v1") with the base URL unchanged, so chat, billing, usage, web search, login validation and the service probe now use `/v1/*`. A base URL that still serves only the older spelling is detected once — a 404 on the generate route — and the process falls back to `/alpha` for every later request. The pinned CLI constant is now `1.95.0`; the release's other feature (Agent Plugins) never reaches this adapter.
+- **Add `stealth/tinsel-alpha:free` to the picker**: Go tier, 1,048,576 context, text + image input, free while the stealth preview lasts, and not routed under ZDR. It carries no output ceiling (the catalog reports `maxOutputTokens: null`) and stays out of the thinking-model set on purpose — the live route emits text deltas only, even though the pricing page's `caps.reasoning` says otherwise.
+
+### Fixed
+
+- **Switching to a thinking model mid-session no longer fails every later turn with HTTP 400 `Missing required parameter: 'messages[N].reasoning_content'`** ([#144](https://github.com/Mars-Sea/dsh-commandcode-provider/issues/144)). The gateway demands a reasoning part on every earlier assistant message, and a turn produced before the switch — or by a non-thinking model — has none. Both transports that can satisfy the contract (the CLI's content parts and Chat Completions' `reasoning_content`) now fill such a turn with a short placeholder, gated on the TARGET model so a non-thinking model never receives a field its contract omits. The Messages transport stays untouched: a replayed `thinking` block is only valid beside its recorded signature. Verified against the live gateway — the same history that answers 400 without the fill answers 200 with it, on both `/v1/generate` and `/provider/v1/chat/completions`.
+
+- **A stale `/v1` route no longer fails the turn** on a base URL that has not moved yet: the first 404 falls back to `/alpha` and the same body is re-sent once; a second 404 still surfaces as a real HTTP error.
 ## [0.19.6] - 2026-12-04
 
 ### Added

@@ -198,6 +198,54 @@ function makeReport(failures: string[] = []): CommandCodeAccountsReport {
   }
 }
 
+/** 报告里的一条账户行；`id` 由宿主给定：有引用名就是引用名，字面量账号是 `account-N`。 */
+function reportRow(id: string, label: string): CommandCodeAccountsReport['accounts'][number] {
+  return { id, label, configured: true, active: false, mark: '', cooldownUntil: 0, report: { failures: [] } }
+}
+
+/** 账户卡一行一个 `cc-accountName`；`t` 返回 key 本身，所以默认行读作 `accountDefault`。 */
+function accountLabels(root: ReactTestRenderer): string[] {
+  return root.root.findAll((node) => typeof node.type === 'string' && String(node.props.className ?? '').split(' ').includes('cc-accountName'))
+    .map((node) => textOf(node.props.children))
+}
+
+test('设置文档里没有的按引用名账户不再画成幽灵行', (t) => {
+  // 报告是删除之前发出的快照（或镜像还没收到那次变更）。设置文档只承认 B，
+  // 把 A 画出来只会得到一行没有重命名、没有移除入口的「幽灵」。
+  const props = makeProps([])
+  props.state = makeState({ accounts: [{ id: 'B_KEY', ref: 'B_KEY', label: 'B', configured: true, credentialKnown: true, writable: true }] })
+  props.usage = {
+    status: 'ready', error: undefined, fetchedAt: 1,
+    report: { accounts: [makeReport().accounts[0]!, reportRow('B_KEY', 'B'), reportRow('A_KEY', 'A')] },
+  }
+  let root!: ReactTestRenderer
+  act(() => { root = create(createElement(AccountsCard, props)) })
+  t.after(() => { act(() => { root.unmount() }) })
+  assert.deepEqual(accountLabels(root), ['accountDefault', 'B'])
+})
+
+test('没有引用名的字面量账户仍然靠报告展示', (t) => {
+  // 宿主给这类账号编号为 `account-N`，设置文档里没有它们对应的行——它们只能从
+  // 报告里来，不能和上面的幽灵行一起被过滤掉。
+  const props = makeProps([])
+  props.usage = { status: 'ready', error: undefined, fetchedAt: 1, report: { accounts: [makeReport().accounts[0]!, reportRow('account-2', 'Literal')] } }
+  let root!: ReactTestRenderer
+  act(() => { root = create(createElement(AccountsCard, props)) })
+  t.after(() => { act(() => { root.unmount() }) })
+  assert.deepEqual(accountLabels(root), ['accountDefault', 'Literal'])
+})
+
+test('设置文档还没到时照常显示报告里的账户行', (t) => {
+  // 首屏两次读取不同步：这时「文档里没有」还说明不了任何事，过滤会让行闪一下。
+  const props = makeProps([])
+  props.state = makeState({ available: false })
+  props.usage = { status: 'ready', error: undefined, fetchedAt: 1, report: { accounts: [makeReport().accounts[0]!, reportRow('A_KEY', 'A')] } }
+  let root!: ReactTestRenderer
+  act(() => { root = create(createElement(AccountsCard, props)) })
+  t.after(() => { act(() => { root.unmount() }) })
+  assert.deepEqual(accountLabels(root), ['accountDefault', 'A'])
+})
+
 test('错误状态首屏会复检，并按 30 秒节奏继续重试', (t) => {
   // 旧行为是只在 idle 时读一次：一次失败就永久挂在卡片上（用户读作「经常出错」）。
   // 现在 error 也算待复检，节奏由 USAGE_AUTO_RETRY_MS 约束、由 controller 的冷却窗兜底。
@@ -218,7 +266,7 @@ test('部分端点失败的报告同样会进入复检循环', (t) => {
   const calls: string[] = []
   let root!: ReactTestRenderer
   const props = makeProps(calls)
-  props.usage = { status: 'ready', report: makeReport(['/alpha/usage/summary: HTTP 503']), error: undefined, fetchedAt: 1 }
+  props.usage = { status: 'ready', report: makeReport(['/v1/usage/summary: HTTP 503']), error: undefined, fetchedAt: 1 }
   act(() => { root = create(createElement(AccountsCard, props)) })
   assert.deepEqual(calls, ['auto'], '不完整的报告值得再要一次')
   act(() => { t.mock.timers.tick(USAGE_AUTO_RETRY_MS) })
@@ -696,5 +744,70 @@ test('自定义显示范围：搜索框由弹层承载，输入可见、可清�
   act(() => { row!.props.onClick() })
   assert.deepEqual(picked, [['a', 'c']], '点行是把该项从选择里移除')
   assert.equal(searchInput()!.props.value, '', '选中后搜索词必须自动清空')
+  act(() => { root.unmount() })
+})
+
+test('账户卡片存在今日汇总时以单条紧凑统计配合今日/本账期切换展示', () => {
+  const props = makeProps([])
+  props.state = makeState({ anyAccountConfigured: true, apiKeyConfigured: true })
+  props.usage = {
+    status: 'ready',
+    error: undefined,
+    fetchedAt: Date.parse('2026-12-10T01:30:00Z'),
+    report: {
+      accounts: [{
+        id: 'default',
+        label: 'Default',
+        configured: true,
+        active: true,
+        mark: '',
+        cooldownUntil: 0,
+        report: {
+          failures: [],
+          todayUsage: {
+            totalCount: 18,
+            completedCount: 18,
+            failedCount: 0,
+            totalCost: 0.2631,
+            totalCredits: 0.26,
+            totalTokensIn: 3_380_000,
+            totalTokensOut: 64_000,
+            successRate: 100,
+            periodBasis: 'billing-period',
+            periodStart: Date.parse('2026-12-09T16:00:00.000Z'),
+          },
+          usage: {
+            totalCount: 120,
+            completedCount: 119,
+            failedCount: 1,
+            totalCost: 12.34,
+            totalCredits: 12.34,
+            totalTokensIn: 10_000_000,
+            totalTokensOut: 500_000,
+            successRate: 99.2,
+            periodBasis: 'billing-period',
+          },
+        },
+      }],
+    },
+  }
+  let root!: ReactTestRenderer
+  act(() => { root = create(createElement(AccountsCard, props)) })
+  assert.equal(root.root.findAll((node) => node.props.className === 'cc-usageHeroSpend').length, 1, '只渲染一个对称消费区，不垂直堆叠两条')
+  const segButtons = root.root.findAll((node) => node.type === 'button' && String(node.props.className).includes('cc-usageSegBtn'))
+  assert.deepEqual(segButtons.map((b) => textOf(b.props.children)), ['usageToday', 'usagePeriodSection'])
+  // 消费列自己的标签说明这列数字是今日花费；切换按钮只写作用域（今日/本账期）。
+  const statsHead = root.root.findAll((node) => node.props.className === 'cc-usageStatsHead')
+  assert.equal(statsHead.length, 1)
+  const spendLabels = statsHead[0]!.findAll((node) => node.props.className === 'cc-balanceLabel')
+  assert.deepEqual(spendLabels.map((node) => textOf(node.props.children)), ['usageTodaySpend'])
+  const todayValues = root.root.findAll((node) => node.props.className === 'cc-balanceValue')
+  assert.equal(textOf(todayValues.at(-1)?.props.children), '$0.26')
+  assert.equal(todayValues.at(-1)?.props.title, '$0.2631')
+  assert.match(JSON.stringify(root.toJSON()), /3\.4M/)
+  act(() => { segButtons[1]!.props.onClick() })
+  const periodValues = root.root.findAll((node) => node.props.className === 'cc-balanceValue')
+  assert.equal(textOf(periodValues.at(-1)?.props.children), '$12.34')
+  assert.equal(periodValues.at(-1)?.props.title, undefined)
   act(() => { root.unmount() })
 })

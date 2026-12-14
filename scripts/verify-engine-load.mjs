@@ -273,6 +273,47 @@ function platformSeeds(modules) {
   }
 }
 
+/**
+ * Module specifiers a mounted Client row provides from its own bundle.
+ *
+ * dsh `0.2.3-alpha.4` stopped seeding React from the Web shell: the `immediately`
+ * row `@deepseek-ai/dsh-client-ui-react` answers `react`, `react-dom`,
+ * `react/jsx-runtime` and their subpaths through the module table, while
+ * `PLATFORM_MODULES` still lists them as specifiers every dynamic Client bundle
+ * may require without declaring them. Each row records that map on its own
+ * registration (`provides:{…}`) in its browser entry, so a specifier listed there
+ * is satisfied by the composition exactly like a shell seed.
+ * @param modules - the engine's `node_modules` directory.
+ * @returns the specifiers every installed Client row provides.
+ */
+function providedClientModules(modules) {
+  const provided = new Set()
+  const scope = join(modules, SCOPE)
+  if (!existsSync(scope)) return provided
+  for (const name of readdirSync(scope)) {
+    const entry = join(scope, name, 'lib', 'client.js')
+    if (!existsSync(entry)) continue
+    const source = readFileSync(entry, 'utf8')
+    const at = source.indexOf('provides:{')
+    if (at === -1) continue
+    // Bound the scan to that object literal: the rest of the bundle carries
+    // unrelated quoted keys, and accepting one would hide a real gap.
+    let depth = 0
+    let end = at
+    for (; end < source.length; end += 1) {
+      if (source[end] === '{') depth += 1
+      else if (source[end] === '}') {
+        depth -= 1
+        if (depth === 0) break
+      }
+    }
+    for (const match of source.slice(at, end + 1).matchAll(/(?:'([^']+)'|"([^"]+)")\s*:/g)) {
+      provided.add(match[1] ?? match[2])
+    }
+  }
+  return provided
+}
+
 /** Copy the published surface into a tree whose peers are the engine's. */
 function stageBundle(engineModules, scratch) {
   const modules = join(scratch, 'node_modules')
@@ -387,7 +428,7 @@ async function checkEngineAdmission(engineRoot, version) {
   let issue
   try {
     issue = evaluate(manifest, undefined, version)
-    for (const unsupported of ['0.2.1-rc.5', '0.2.2-alpha.3', '0.2.3-alpha.1', '0.2.4-alpha.1']) {
+    for (const unsupported of ['0.2.1-rc.5', '0.2.2-alpha.3', '0.2.3-alpha.1', '0.2.4-alpha.1', '0.2.3-alpha.4', '0.3.1-alpha.1']) {
       const refusal = evaluate(manifest, undefined, unsupported)
       if (refusal?.requirements?.['engines.dsh'] !== manifest.engines.dsh || refusal.exempted) {
         fail(`host compatibility preflight did not reject unsupported dsh ${unsupported}`)
@@ -408,7 +449,7 @@ async function checkEngineAdmission(engineRoot, version) {
     + '— the plugin would be disabled, its bundle skipped, and installation refused')
 }
 
-/** Check 3: the client bundle requires only seeds or mounted client rows. */
+/** Check 3: the client bundle requires only platform seeds, provided modules, or mounted client rows. */
 function checkClientRequires(engineModules) {
   const source = readFileSync(join(repositoryDir, 'lib', 'client.js'), 'utf8')
   const seeded = platformSeeds(engineModules)
@@ -416,15 +457,71 @@ function checkClientRequires(engineModules) {
     warn('no dsh-web-frontend dist in this engine, skipped the client require audit')
     return
   }
+  const provided = providedClientModules(engineModules)
   for (const specifier of requiredModules(source)) {
     if (specifier.startsWith('node:')) continue
     if (seeded(specifier)) continue
+    if (provided.has(specifier)) continue
     const manifest = join(engineModules, ...specifier.split('/'), 'package.json')
     if (existsSync(manifest) && JSON.parse(readFileSync(manifest, 'utf8')).dsh?.client !== undefined) continue
-    fail(`lib/client.js requires "${specifier}", which is neither a platform seed nor a mounted dsh.client row`)
+    fail(`lib/client.js requires "${specifier}", which is neither a platform seed, nor a module a mounted Client row provides, nor a mounted dsh.client row`)
+  }
+  // Verify every named symbol accessed on `@deepseek-ai/dsh-client-ui-primitives`
+  // actually exists in this engine's primitives bundle (catches cross-engine
+  // missing hooks such as `useAnchoredPosition` on older RCs).
+  //
+  // dsh 0.2.3-alpha.3 split the package: `lib/index.js` is the host row now (it
+  // exports `apply` only) and the browser symbols moved behind the `./client`
+  // export. Read the entry the manifest declares for that bundle, falling back
+  // to the root for the older engines that publish the symbols there; reading
+  // the host stub would report every symbol the plugin uses as missing.
+  const primitivesDir = join(engineModules, '@deepseek-ai', 'dsh-client-ui-primitives')
+  const clientEntry = (() => {
+    try {
+      const manifest = JSON.parse(readFileSync(join(primitivesDir, 'package.json'), 'utf8'))
+      const entry = manifest.exports?.['./client']
+      const relative = typeof entry === 'string' ? entry : entry?.default
+      return typeof relative === 'string' ? join(primitivesDir, relative) : undefined
+    } catch {
+      return undefined
+    }
+  })()
+  const primitivesPath = clientEntry !== undefined && existsSync(clientEntry)
+    ? clientEntry
+    : join(primitivesDir, 'lib', 'index.js')
+  const binding = /(?:const|let|var)\s+([A-Za-z0-9_$]+)\s*=\s*require\(\s*["']@deepseek-ai\/dsh-client-ui-primitives["']\s*\)/.exec(source)
+  if (binding !== null && existsSync(primitivesPath)) {
+    const primitivesSource = readFileSync(primitivesPath, 'utf8')
+    const exportMatch = /^export\s*\{([^}]+)\}/m.exec(primitivesSource)
+    const exported = exportMatch === null
+      ? undefined
+      : new Set(
+          exportMatch[1]
+            .split(',')
+            .map((item) => item.trim())
+            .filter(Boolean)
+            .map((item) => {
+              const parts = item.split(/\s+as\s+/)
+              return (parts[1] ?? parts[0]).trim()
+            }),
+        )
+    const escapeSymbol = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const alias = escapeSymbol(binding[1])
+    const used = new Set(
+      [...source.matchAll(new RegExp(`\\b${alias}\\.([A-Za-z0-9_$]+)\\b`, 'g'))].map((m) => m[1]),
+    )
+    // A pre-bundled client entry carries no `export {}` list, so fall back to
+    // a word-boundary presence check: it still names the symbol upstream dropped.
+    for (const symbol of used) {
+      const present = exported === undefined
+        ? new RegExp(`\\b${escapeSymbol(symbol)}\\b`).test(primitivesSource)
+        : exported.has(symbol)
+      if (!present) {
+        fail(`lib/client.js accesses "${symbol}" on @deepseek-ai/dsh-client-ui-primitives, which this engine does not export`)
+      }
+    }
   }
 }
-
 /**
  * Check 5: the staged bundle prices request images against THIS engine.
  *
@@ -862,17 +959,126 @@ function enterAndAnnounce(ctx, session) {
   return release
 }
 
+/** Whether one engine package resolves from this require. */
+function resolves(require, name) {
+  try {
+    require.resolve(name)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Which package provides `ctx.sessions` on this engine.
+ *
+ * dsh `0.2.3-alpha.4` split the Session layer: `@deepseek-ai/dsh-session` became
+ * a library, `@deepseek-ai/dsh-session-store` became the plugin, and a Session is
+ * constructed from `ctx.sessionData` data instead of a Store-side id. Mounting
+ * the removed plugin row makes every dependent probe report `invalid plugin,
+ * expect function or object with an "apply" method, received undefined`, so the
+ * probes below resolve the package the engine actually ships.
+ * @param require - require anchored in this engine's tree.
+ * @returns the split flag and the short name of the package to mount.
+ */
+function sessionLayer(require) {
+  const split = resolves(require, `${SCOPE}/dsh-session-store`)
+  return { split, sessions: split ? 'dsh-session-store' : 'dsh-session' }
+}
+
+/**
+ * The Session library and data layer, on engines that publish them.
+ * `@deepseek-ai/dsh-session-data` does not exist before the split, so it is only
+ * loaded when {@link sessionLayer} reports it.
+ * @param layer - result of {@link sessionLayer}.
+ * @param load - module loader that takes a full package name.
+ * @returns `{ session, data }`, or undefined on engines that predate the split.
+ */
+async function sessionModules(layer, load) {
+  if (!layer.split) return undefined
+  const [session, data] = await Promise.all([
+    load(`${SCOPE}/dsh-session`),
+    load(`${SCOPE}/dsh-session-data`),
+  ])
+  return { session, data }
+}
+
+/**
+ * Build a `prepare(id, meta?, seed?, inheritedEventCount?)` wrapper over this
+ * engine's construction path, so every probe keeps one call shape on both sides
+ * of the split. Before it, the Store accepts the id and the seed options; after
+ * it, the Store only adopts validated `SessionData`, whose header and log are
+ * built here the way the data provider would build them.
+ * @param ctx - host whose `sessions` service is mounted.
+ * @param modules - result of {@link sessionModules}.
+ * @returns the factory the probes call.
+ */
+function sessionFactory(ctx, modules, data) {
+  if (modules === undefined) {
+    return (id, meta, seed, inheritedEventCount) => (seed === undefined && meta === undefined)
+      ? ctx.sessions.prepare(id)
+      : ctx.sessions.prepare(id, { seed, inheritedEventCount, meta })
+  }
+  const { buildSessionHeader, checkSessionLog } = modules.session
+  const { ArraySessionData } = modules.data
+  // dsh 0.3 binds the creating `sessionData` service into the data; without it
+  // every projection read on the Session throws. Older engines take the log alone.
+  const bindsService = Object.getPrototypeOf(ArraySessionData.prototype).constructor.length >= 2
+  return (id, meta, seed, inheritedEventCount) => ctx.sessions.prepare(
+    bindsService
+      ? new ArraySessionData(checkSessionLog(id, buildSessionHeader(id, meta), seed, inheritedEventCount, 'snapshot'), data())
+      : new ArraySessionData(checkSessionLog(id, buildSessionHeader(id, meta), seed, inheritedEventCount, 'snapshot')),
+    { mode: 'create' },
+  )
+}
+
+/**
+ * A provider for `ctx.sessionData` on engines that split the Session layer: the
+ * Agent Loop reaches its Store through that service, and this probe only creates
+ * Sessions, so array-backed data over `checkSessionLog` is enough and no
+ * persistence backend has to be mounted.
+ * @param load - module loader that takes a short package name (`dsh-session`).
+ * @returns the Cordis plugin class to mount next to the Store.
+ */
+async function memorySessionData(load) {
+  const [{ checkSessionLog }, { ArraySessionData, SessionDataService }] = await Promise.all([
+    load('dsh-session'),
+    load('dsh-session-data'),
+  ])
+  // dsh 0.3 makes `ArraySessionData` take the service that created it as a second
+  // argument (state reads go through it); older engines take the log alone.
+  // `ArraySessionData` declares no constructor of its own, so its `length` is 0 —
+  // read the inherited arity through the prototype chain.
+  const bindsService = Object.getPrototypeOf(ArraySessionData.prototype).constructor.length >= 2
+  return class MemorySessionData extends SessionDataService {
+    async createData(header, options) {
+      const log = checkSessionLog(header.id, header, options.seed, options.inheritedEventCount, 'snapshot')
+      return bindsService ? new ArraySessionData(log, this) : new ArraySessionData(log)
+    }
+
+    async open(id) {
+      throw new Error(`this probe only creates sessions, cannot open ${id}`)
+    }
+  }
+}
+
 /** 真实历史服务读取关闭会话和分支，真实 Gateway 校验查询及纯数字响应。 */
 async function checkAnalyticsHistory(staged, engineModules) {
   if (staged === undefined) return
   const require = createRequire(join(dirname(engineModules), 'analytics-probe.cjs'))
   const load = async name => import(pathToFileURL(require.resolve(name)).href)
+  const layer = sessionLayer(require)
   const [{ Context, Service }, { default: SessionStore }, { default: SessionQuery }, { TypertRegistry }, { TypertGatewayService }, { default: SessionProjectionRegistry }, plugin] = await Promise.all([
-    load(`${SCOPE}/cordis`), load(`${SCOPE}/dsh-session`), load(`${SCOPE}/dsh-session-query`), load(`${SCOPE}/dsh-typert-registry`), load(`${SCOPE}/dsh-api-gateway`),
+    load(`${SCOPE}/cordis`), load(`${SCOPE}/${layer.sessions}`), load(`${SCOPE}/dsh-session-query`), load(`${SCOPE}/dsh-typert-registry`), load(`${SCOPE}/dsh-api-gateway`),
     load(`${SCOPE}/dsh-session-projection`),
     import(pathToFileURL(join(staged, 'lib', 'index.js')).href),
   ])
+  const sessionLayerModules = await sessionModules(layer, load)
+  const memoryData = sessionLayerModules === undefined
+    ? undefined
+    : await memorySessionData(name => load(`${SCOPE}/${name}`))
   const ctx = new Context(), savedFetch = globalThis.fetch, stored = new Map()
+  const prepareSession = sessionFactory(ctx, sessionLayerModules, () => ctx.sessionData)
   const peer = await engineOwnerPeer(ctx, load)
   globalThis.fetch = async () => { throw new Error('合成统计检查不访问网络') }
   class ProbeLlm extends Service {
@@ -900,6 +1106,7 @@ async function checkAnalyticsHistory(staged, engineModules) {
     new ReadStorage(ctx)
     await pluginEngineRemoteAccess(ctx, load)
     await ctx.plugin(SessionStore)
+    if (memoryData !== undefined) await ctx.plugin(memoryData)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SessionQuery)
     await ctx.plugin(TypertRegistry)
@@ -915,12 +1122,12 @@ async function checkAnalyticsHistory(staged, engineModules) {
       s.append('turn/end', { turn, reason: { kind: 'error', error: { code: 'UNKNOWN', message: '合成错误' } } })
     }
     const enterAnnounced = session => enterAndAnnounce(ctx, session)
-    const parent = ctx.sessions.prepare('analytics-parent'), detach = enterAnnounced(parent)
+    const parent = prepareSession('analytics-parent'), detach = enterAnnounced(parent)
     appendAttempt(parent, 1, 100)
     const original = await query.readSession(parent.id)
     stored.set(parent.id, original)
     detach()
-    const child = ctx.sessions.prepare('analytics-child', { seed: original.events, inheritedEventCount: original.events.length, meta: { isSeeded: true, parentSession: parent.id } })
+    const child = prepareSession('analytics-child', { isSeeded: true, parentSession: parent.id }, original.events, original.events.length)
     const detachChild = enterAnnounced(child)
     appendAttempt(child, 2, 200)
     stored.set(child.id, await query.readSession(child.id))
@@ -953,11 +1160,17 @@ async function checkCostProjection(staged, engineModules) {
   if (staged === undefined) return
   const require = createRequire(join(dirname(engineModules), 'cost-projection-probe.cjs'))
   const load = async name => import(pathToFileURL(require.resolve(name)).href)
+  const layer = sessionLayer(require)
   const [{ Context, Service }, { default: SessionStore }, { default: SessionQuery }, { TypertRegistry }, { TypertGatewayService }, { default: SessionProjectionRegistry }, plugin] = await Promise.all([
-    load(`${SCOPE}/cordis`), load(`${SCOPE}/dsh-session`), load(`${SCOPE}/dsh-session-query`), load(`${SCOPE}/dsh-typert-registry`), load(`${SCOPE}/dsh-api-gateway`), load(`${SCOPE}/dsh-session-projection`),
+    load(`${SCOPE}/cordis`), load(`${SCOPE}/${layer.sessions}`), load(`${SCOPE}/dsh-session-query`), load(`${SCOPE}/dsh-typert-registry`), load(`${SCOPE}/dsh-api-gateway`), load(`${SCOPE}/dsh-session-projection`),
     import(pathToFileURL(join(staged, 'lib', 'index.js')).href),
   ])
+  const sessionLayerModules = await sessionModules(layer, load)
+  const memoryData = sessionLayerModules === undefined
+    ? undefined
+    : await memorySessionData(name => load(`${SCOPE}/${name}`))
   const ctx = new Context(), savedFetch = globalThis.fetch
+  const prepareSession = sessionFactory(ctx, sessionLayerModules, () => ctx.sessionData)
   await engineOwnerPeer(ctx, load)
   globalThis.fetch = async () => { throw new Error('合成费用投影检查不访问网络') }
   class ProbeLlm extends Service {
@@ -977,6 +1190,7 @@ async function checkCostProjection(staged, engineModules) {
     new EmptyStorage(ctx)
     await pluginEngineRemoteAccess(ctx, load)
     await ctx.plugin(SessionStore)
+    if (memoryData !== undefined) await ctx.plugin(memoryData)
     await ctx.plugin(SessionQuery)
     await ctx.plugin(TypertRegistry)
     await ctx.plugin(TypertGatewayService, {})
@@ -985,7 +1199,7 @@ async function checkCostProjection(staged, engineModules) {
     await ctx.plugin({ inject: plugin.inject, apply(c) { plugin.apply(c, { apiKeyEnv: 'COST_PROBE' }) } })
     const registry = ctx.get('sessionProjections')
     assert.ok(registry, '宿主没有提供 sessionProjections 服务')
-    const session = ctx.sessions.prepare('cost-probe'), release = enterAndAnnounce(ctx, session)
+    const session = prepareSession('cost-probe'), release = enterAndAnnounce(ctx, session)
     session.append('turn/start', { turn: 1 })
     session.append('step/start', { turn: 1, step: 1 })
     session.append('request/header', { header: { config: { provider: 'commandcode', model: 'gpt-5.6-luna' } }, reason: 'initial' })
@@ -1154,12 +1368,14 @@ async function checkReasoningRetry(staged, engineModules) {
   if (staged === undefined) return
   const require = createRequire(join(dirname(engineModules), 'reasoning-retry-probe.cjs'))
   const load = (name) => import(pathToFileURL(require.resolve(`${SCOPE}/${name}`)).href)
+  const layer = sessionLayer(require)
   const ctxModules = await Promise.all([
-    load('cordis'), load('dsh-llm'), load('dsh-session'), load('dsh-session-projection'),
+    load('cordis'), load('dsh-llm'), load(layer.sessions), load('dsh-session-projection'),
     load('dsh-system-prompt'), load('dsh-tools'), load('dsh-agent'), load('dsh-agent-loop'), load('dsh-llm-retry'),
     import(pathToFileURL(join(staged, 'lib', 'index.js')).href),
   ])
   const [{ Context }, llm, sessions, projections, prompt, tools, agents, loop, retry, plugin] = ctxModules
+  const memoryData = layer.split ? await memorySessionData(load) : undefined
   const ctx = new Context(), savedFetch = globalThis.fetch
   const model = 'deepseek/deepseek-v4.1-flash'
   const apiBase = 'https://engine-reasoning-retry.invalid'
@@ -1174,6 +1390,7 @@ async function checkReasoningRetry(staged, engineModules) {
   try {
     await ctx.plugin(projections.default)
     await ctx.plugin(sessions.default)
+    if (memoryData !== undefined) await ctx.plugin(memoryData)
     await ctx.plugin(agents.default)
     await ctx.plugin(llm.LlmRuntime)
     await ctx.plugin(prompt.default, { personaPrefix: '' })
@@ -1395,7 +1612,7 @@ async function checkGatewayRequestFacts(staged, engineModules) {
     pending.release()
     await old
     assert.deepEqual(calls.map(call => call.url), [
-      `${a}/provider/v1/chat/completions`, `${a}/alpha/billing/credits`, `${a}/provider/v1/chat/completions`,
+      `${a}/provider/v1/chat/completions`, `${a}/v1/billing/credits`, `${a}/provider/v1/chat/completions`,
     ])
     assert.equal(calls[2].key, 'Bearer synthetic-default', '旧调用固定账号定义')
     await generate()
@@ -1430,7 +1647,7 @@ async function checkGatewayRequestFacts(staged, engineModules) {
     await rotating
     assert.deepEqual(calls.slice(beforeRotation), [
       { url: `${d}/provider/v1/chat/completions`, key: 'Bearer synthetic-extra' },
-      { url: `${d}/alpha/whoami`, key: 'Bearer synthetic-extra' },
+      { url: `${d}/v1/whoami`, key: 'Bearer synthetic-extra' },
       { url: `${d}/provider/v1/chat/completions`, key: 'Bearer synthetic-default' },
     ], '真实轮换回调必须沿用原连接及账号定义')
     await generate()

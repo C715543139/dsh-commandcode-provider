@@ -264,8 +264,12 @@ test('the footer card stacks 5-hour then weekly, and leaves uncapped windows out
   assert.equal(view.footerBars[0]?.percent, '100%')
   assert.equal(view.footerBars[0]?.warn, true)
   assert.equal(view.footerBars[0]?.detail, '$3.00 / $3.00')
+  // An exhausted window has nothing left; the zero floor keeps the figure
+  // from reading as a negative balance.
+  assert.equal(view.footerBars[0]?.remaining, '$0.00')
   assert.equal(view.footerBars[1]?.percent, '22%')
   assert.equal(view.footerBars[1]?.warn, false)
+  assert.equal(view.footerBars[1]?.remaining, '$4.68')
 
   const uncapped = buildPanelView({
     usage: usage({
@@ -276,6 +280,54 @@ test('the footer card stacks 5-hour then weekly, and leaves uncapped windows out
     apiKeyConfigured: true,
   })
   assert.deepEqual(uncapped.footerBars.map((bar) => bar.label), ['fiveHourShort'])
+})
+
+test('the hover panel gets one row per figure, localized, not one wrapped string', () => {
+  const input = {
+    usage: usage({
+      report: {
+        accounts: [entry({
+          report: {
+            credits: CREDITS,
+            plan: { planId: 'individual-pro', name: 'Pro', status: 'active', monthlyCredits: 60, currentPeriodEnd: 0 },
+            usage: {
+              totalCount: 12,
+              totalCost: 1.32,
+              successRate: 99.9,
+              completedCount: 11,
+              failedCount: 1,
+              totalCredits: 1.4,
+              totalTokensIn: 1000,
+              totalTokensOut: 200,
+              periodBasis: 'billing-period',
+            },
+          },
+        })],
+      },
+    }),
+    apiKeyConfigured: true,
+  }
+  const english = buildPanelView(input)
+  // A ROW per window: the projection hands the component structure (label /
+  // value / warn) so the panel can align figures instead of relying on the
+  // browser to wrap one long native title.
+  assert.deepEqual(english.footRows.map((row) => row.label), ['fiveHourShort', 'weeklyShort', 'monthly'])
+  // The remainder ALONE: the card already draws the bar share and the
+  // percentage, so a denominator in the panel would repeat a visible number.
+  assert.deepEqual(english.footRows.map((row) => row.value), ['$0.00', '$4.68', '$60.00'])
+  assert.deepEqual(english.footRows.map((row) => row.warn), [true, false, false])
+  assert.deepEqual(english.footRows.map((row) => row.labelText), ['5-hour', 'Weekly', 'Monthly'])
+  // The period total is deliberately NOT a row: listed under the monthly
+  // remainder it reads like one more limit. It stays in the accessible name.
+  assert.ok(!english.footRows.some((row) => row.label === 'spend'))
+  assert.match(english.footTitle, /Spend \$1\.32/)
+
+  // The label is resolved INSIDE the projection: a translator that only reached
+  // `text` would leave the rendered panel English.
+  const chinese = buildPanelView({ ...input, t: (key) => PANEL_COPY_ZH[key] })
+  assert.deepEqual(chinese.footRows.map((row) => row.labelText), ['5 小时', '每周', '月额度'])
+  // Figures are language-free, so both halves must agree.
+  assert.deepEqual(chinese.footRows.map((row) => row.value), english.footRows.map((row) => row.value))
 })
 
 test('the accessible footer title carries the visible figures', () => {
@@ -304,8 +356,14 @@ test('the accessible footer title carries the visible figures', () => {
     apiKeyConfigured: true,
   })
   assert.match(view.footTitle, /^Command Code · Pro/)
-  assert.match(view.footTitle, /5-hour \$3\.00 \/ \$3\.00 \(100%\)/)
-  assert.match(view.footTitle, /Weekly \$1\.32 \/ \$6\.00 \(22%\)/)
+  // One figure per window and it is the REMAINDER, with no denominator and no
+  // percentage: the card prints both, so repeating either only lengthens the
+  // accessible name without adding a fact.
+  assert.match(view.footTitle, /5-hour \$0\.00/)
+  assert.match(view.footTitle, /Weekly \$4\.68/)
+  assert.ok(!view.footTitle.includes('$3.00'), view.footTitle)
+  assert.ok(!view.footTitle.includes('$6.00'), view.footTitle)
+  assert.ok(!view.footTitle.includes('(100%)'), view.footTitle)
   assert.match(view.footTitle, /\$1\.32/)
   assert.equal(view.planName, 'Pro')
 })
@@ -367,13 +425,16 @@ test('monthly consumption is the CLI\'s limit-minus-remaining derivation', () =>
     percent: '71%',
     barPercent: 71,
     warn: false,
+    remaining: '$8.68',
     detail: '$21.32 / $30.00',
+    limit: '$30.00',
   })
-  assert.match(view.footTitle, /Monthly \$21\.32 \/ \$30\.00 \(71%\)/)
+  assert.match(view.footTitle, /Monthly \$8\.68/)
+  assert.ok(!view.footTitle.includes('$30.00'), view.footTitle)
 })
 
 test('a billing endpoint that reported nothing never reads as a consumed quota', () => {
-  // The regression this pins: `/alpha/billing/credits` is one of four endpoints
+  // The regression this pins: `/v1/billing/credits` is one of four endpoints
   // fetched in parallel, so it fails ON ITS OWN while the plan still arrives.
   // Reading the absent balance as 0 turned that partial failure into a confident
   // "100% used, quota exhausted".
@@ -383,7 +444,7 @@ test('a billing endpoint that reported nothing never reads as a consumed quota',
         accounts: [entry({
           report: {
             plan: { planId: 'individual-pro', name: 'Pro', status: 'active', monthlyCredits: 30, currentPeriodEnd: 0 },
-            failures: ['/alpha/billing/credits: service unavailable'],
+            failures: ['/v1/billing/credits: service unavailable'],
           },
         })],
       },
@@ -565,7 +626,7 @@ test('a received but unreadable response does not claim the network is down', ()
   const view = buildPanelView({
     usage: usage({
       status: 'ready',
-      report: { accounts: [entry({ report: { failures: ['/alpha/whoami: HTTP 200 returned an unreadable body'], blocked: 'invalid-response' } })] },
+      report: { accounts: [entry({ report: { failures: ['/v1/whoami: HTTP 200 returned an unreadable body'], blocked: 'invalid-response' } })] },
     }),
     apiKeyConfigured: true,
   })
@@ -584,7 +645,7 @@ test('a blocked verdict carries the endpoint messages as its detail', () => {
         accounts: [entry({
           report: {
             blocked: 'network',
-            failures: ['/alpha/whoami: fetch failed', '/alpha/billing/credits: The operation was aborted due to timeout'],
+            failures: ['/v1/whoami: fetch failed', '/v1/billing/credits: The operation was aborted due to timeout'],
           },
         })],
       },
@@ -592,7 +653,7 @@ test('a blocked verdict carries the endpoint messages as its detail', () => {
     apiKeyConfigured: true,
   })
   assert.equal(view.failure?.title, 'errorNetwork')
-  assert.match(view.failure?.detail ?? '', /^\/alpha\/whoami: fetch failed · /)
+  assert.match(view.failure?.detail ?? '', /^\/v1\/whoami: fetch failed · /)
   assert.match(view.failure?.detail ?? '', /aborted due to timeout/)
 })
 
@@ -807,6 +868,11 @@ test('omitted purchased and free balances remain unknown while explicit zero is 
   assert.equal(view.noKey, false, 'Host-resolved literal or CLI keys override an absent browser credential ref')
   assert.equal(view.accounts[0]?.monthly?.purchased, '$0.00')
   assert.equal(view.accounts[0]?.monthly?.free, '—')
+  // No plan total means no monthly bar in the card, but the balance itself is
+  // known: the hero prints it, so the accessible name has to carry it too.
+  assert.equal(view.remaining, '$60.00')
+  assert.equal(view.remainingReported, true)
+  assert.match(view.footTitle, /Remaining \$60\.00/)
   const missing = buildPanelView({ apiKeyConfigured: true, usage: usage({ report: { accounts: [entry({ configured: false })] } }) })
   assert.equal(missing.noKey, true, 'only the Host can establish that no usable key exists')
 })
@@ -830,4 +896,55 @@ test('启动者先卸载时可见性监听也必须解绑，任意卸载顺序�
   stopSecond()
   assert.equal(unsubscribes, 1, '任意卸载顺序都必须解绑一次')
   resetPanelAutoRefresh()
+})
+
+test('todayUsage projects todayStats, footer summary, hover row, and bilingual labels', () => {
+  const todayStart = Date.parse('2026-12-09T16:00:00.000Z')
+  const report: CommandCodeUsageReport = {
+    failures: [],
+    credits: CREDITS,
+    plan: { planId: 'individual-pro', name: 'Pro', status: 'active', monthlyCredits: 60, currentPeriodEnd: 0 },
+    todayUsage: {
+      totalCount: 60,
+      completedCount: 60,
+      failedCount: 0,
+      totalCost: 0.2631,
+      totalCredits: 0.26,
+      totalTokensIn: 3_380_000,
+      totalTokensOut: 64_000,
+      successRate: 100,
+      periodBasis: 'billing-period',
+      periodStart: todayStart,
+    },
+    usage: {
+      totalCount: 120,
+      completedCount: 119,
+      failedCount: 1,
+      totalCost: 12.34,
+      totalCredits: 12.34,
+      totalTokensIn: 10_000_000,
+      totalTokensOut: 500_000,
+      successRate: 99.2,
+      periodBasis: 'billing-period',
+    },
+  }
+  const en = buildPanelView({ usage: usage({ report: { accounts: [entry({ report })] } }), apiKeyConfigured: true })
+  assert.equal(en.todaySummary, '$0.26 · 3.4M tok')
+  assert.equal(en.todayCost, '$0.26')
+  assert.equal(en.remaining, '$60.00')
+  assert.equal(en.remainingReported, true)
+  assert.deepEqual(en.footRows.map((row) => row.label), ['fiveHourShort', 'weeklyShort', 'monthly', 'today'])
+  assert.equal(en.footRows.find((row) => row.label === 'today')?.labelText, "Today's spend")
+  assert.equal(en.footRows.find((row) => row.label === 'today')?.value, '$0.26 · 3.4M tok')
+  assert.match(en.footTitle, /Today's spend \$0\.26 · Spend \$12\.34/)
+  assert.ok(!en.footTitle.includes('tok'), 'tokens ride the hover rows the card is described by')
+  assert.equal(en.selected?.todayStats.find((stat) => stat.label === 'spend')?.value, '$0.2631')
+  assert.equal(en.selected?.todayStats.find((stat) => stat.label === 'tokens')?.value, '3.4M')
+  assert.match(en.selected?.todayPeriod ?? '', /^Official today summary/)
+
+  const zh = buildPanelView({ usage: usage({ report: { accounts: [entry({ report })] } }), apiKeyConfigured: true, t: (key) => PANEL_COPY_ZH[key] })
+  assert.equal(zh.footRows.find((row) => row.label === 'today')?.labelText, '今日花费')
+  assert.match(zh.footTitle, /今日花费 \$0\.26 · 花费 \$12\.34/)
+  assert.ok(!zh.footTitle.includes('tok'), 'tokens ride the hover rows the card is described by')
+  assert.match(zh.selected?.todayPeriod ?? '', /^官方今日汇总/)
 })

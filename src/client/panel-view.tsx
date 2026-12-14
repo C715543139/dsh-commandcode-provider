@@ -17,14 +17,14 @@
  * @module dsh-commandcode-provider/client/panel-view
  */
 
-import { Component, useEffect, useId, useState, type ReactNode } from 'react'
+import { Component, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { Translate } from '@deepseek-ai/dsh-client-ui-slots'
 import type { SnapshotStore } from './snapshot-store.ts'
 import type { UsagePageState } from './usage.ts'
 import type { SettingsPageState } from './settings.ts'
 import { buildPanelView, footerPricingPeriod } from './panel.ts'
-import type { PanelAccountView, PanelView, PanelWindowView } from './panel.ts'
+import type { PanelAccountView, PanelFootRow, PanelView, PanelWindowView } from './panel.ts'
 import { panelTextEN } from './panel-copy.ts'
 import type { PanelKey } from './panel-copy.ts'
 import { ServiceStatusPill } from './service-status-pill.tsx'
@@ -224,16 +224,6 @@ function QuotaBar({ label, value, percent, barPercent, warn, resetsAt, resetsLab
 }
 
 /** A labelled figure. */
-function Tile({ label, value, sub, title }: { label: string; value: string; sub?: string; title?: string | undefined }) {
-  return (
-    <div className="ccp-tile" title={title}>
-      <span className="ccp-tileLabel">{label}</span>
-      <span className="ccp-tileValue">{value}</span>
-      {sub !== undefined && sub !== '' ? <span className="ccp-tileSub">{sub}</span> : null}
-    </div>
-  )
-}
-
 /** The rotation/credential badge line for one account. */
 function markText(account: PanelAccountView, text: (key: PanelKey) => string): string {
   if (account.mark === undefined) return ''
@@ -254,9 +244,22 @@ function initial(label: string): string {
  * windows, then the credit and usage totals.
  */
 function AccountCard({ account, view }: { account: PanelAccountView; view: PanelView }) {
+  const [usageScope, setUsageScope] = useState<'today' | 'period'>('today')
   const text = (key: PanelKey): string => view.text[key] ?? key
   const mark = markText(account, text)
   const monthly = account.monthly
+  const hasToday = account.todayStats.length > 0
+  const hasPeriod = account.stats.length > 0
+  const activeScope = hasToday && (usageScope === 'today' || !hasPeriod) ? 'today' : 'period'
+  const activeStats = activeScope === 'today' ? account.todayStats : account.stats
+  const activePeriod = activeScope === 'today' ? account.todayPeriod : account.usagePeriod
+  const hasUsage = hasToday || hasPeriod
+  const statBy = (label: PanelKey) => activeStats.find((stat) => stat.label === label)
+  const spendStat = statBy('spend')
+  const tokensStat = statBy('tokens')
+  const requestsStat = statBy('requests')
+  const rateStat = statBy('successRate')
+  const hasHero = hasUsage || monthly !== undefined
 
   return (
     <section className="ccp-card" aria-label={account.label}>
@@ -282,34 +285,108 @@ function AccountCard({ account, view }: { account: PanelAccountView; view: Panel
 
       {account.unconfigured ? <p className="ccp-hint">{text('unconfigured')}</p> : null}
 
-      {monthly !== undefined && monthly.known ? (
-        <QuotaBar
-          label={text('monthly')}
-          value={`${monthly.used} / ${monthly.limit}`}
-          percent={`${monthly.percent}%`}
-          barPercent={monthly.barPercent}
-          warn={monthly.exhausted ? text('exhausted') : ''}
-          resetsAt=""
-          resetsLabel=""
-        />
+      {hasHero ? (
+        <div className={hasUsage && monthly !== undefined ? 'ccp-hero' : 'ccp-hero ccp-heroSingle'}>
+          {hasUsage ? (
+            <div className="ccp-heroUsage">
+              <div className="ccp-heroHead">
+                <span className="ccp-heroLabel">{text(activeScope === 'today' ? 'todayUsage' : 'usage')}</span>
+                {hasToday && hasPeriod ? (
+                  <div className="ccp-seg" role="group" aria-label={text('usage')}>
+                    <button
+                      type="button"
+                      className={activeScope === 'today' ? 'ccp-segBtn ccp-segBtnActive' : 'ccp-segBtn'}
+                      aria-pressed={activeScope === 'today'}
+                      onClick={() => setUsageScope('today')}
+                    >
+                      {text('today')}
+                    </button>
+                    <button
+                      type="button"
+                      className={activeScope === 'period' ? 'ccp-segBtn ccp-segBtnActive' : 'ccp-segBtn'}
+                      aria-pressed={activeScope === 'period'}
+                      onClick={() => setUsageScope('period')}
+                    >
+                      {text('billingPeriodShort')}
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+              {spendStat !== undefined ? (
+                <div className="ccp-heroValueRow">
+                  <span className="ccp-heroValue">{spendStat.value}</span>
+                  {spendStat.sub !== '' ? <span className="ccp-heroSub">{spendStat.sub}</span> : null}
+                </div>
+              ) : null}
+              {tokensStat !== undefined ? (
+                <div className="ccp-heroTokens">
+                  <strong className="ccp-heroStrong">{tokensStat.value}</strong>
+                  <span>{text('tokens')}</span>
+                  {tokensStat.sub !== '' ? <span className="ccp-heroMuted">({tokensStat.sub})</span> : null}
+                </div>
+              ) : null}
+              <div className="ccp-heroMeta">
+                {requestsStat !== undefined ? (
+                  <span title={requestsStat.title}>{requestsStat.value} {text('requests')}</span>
+                ) : null}
+                {rateStat !== undefined ? (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>{text('successRate')} {rateStat.value}</span>
+                  </>
+                ) : null}
+                {activePeriod !== '' ? (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>{activePeriod}</span>
+                  </>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
+
+          {monthly !== undefined ? (
+            <div className="ccp-heroCredits">
+              <div className="ccp-heroHead">
+                <span className="ccp-heroLabel">{text('remaining')}</span>
+                {monthly.exhausted ? (
+                  <span className="ccp-warnTag">{text('exhausted')}</span>
+                ) : monthly.known ? (
+                  <span className="ccp-heroPct">{monthly.percent}%</span>
+                ) : null}
+              </div>
+              <div className="ccp-heroValueRow">
+                <span className={monthly.exhausted ? 'ccp-heroValue ccp-heroValueWarn' : 'ccp-heroValue'}>{monthly.remaining}</span>
+                {monthly.known ? <span className="ccp-heroSub">/ {monthly.limit}</span> : null}
+              </div>
+              {monthly.known ? (
+                <div
+                  className="ccp-bar"
+                  role="progressbar"
+                  aria-label={text('monthly')}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={Math.min(100, Math.max(0, monthly.barPercent))}
+                >
+                  <div
+                    className={monthly.exhausted ? 'ccp-barFill ccp-barFillWarn' : 'ccp-barFill'}
+                    style={{ width: `${Math.min(100, Math.max(0, monthly.barPercent))}%` }}
+                  />
+                </div>
+              ) : null}
+              <div className="ccp-heroMeta ccp-heroMetaSplit">
+                {monthly.known ? <span>{text('monthlyUsed')} {monthly.used}</span> : <span>{account.planName !== '' ? account.planName : text('unavailable')}</span>}
+                <span>{text('purchased')} {monthly.purchased} · {text('free')} {monthly.free}</span>
+              </div>
+            </div>
+          ) : null}
+        </div>
       ) : (
         <div className="ccp-planRow">
-          {/* The plan is already in the card's header badge; what is missing
-              here is the RATIO, so the row names the plan the report carries
-              and falls back to a placeholder only when the report is silent. */}
           <span className="ccp-fieldLabel">{text('plan')}</span>
           <span className="ccp-planName">{account.planName !== '' ? account.planName : text('unavailable')}</span>
         </div>
       )}
-
-      {/* A balance the billing endpoint DID report, so a card without a ratio
-          still states something true. */}
-      {monthly !== undefined && monthly.remaining !== '—' ? (
-        <div className="ccp-planRow">
-          <span className="ccp-fieldLabel">{text('remaining')}</span>
-          <span className="ccp-planName">{monthly.remaining}</span>
-        </div>
-      ) : null}
 
       {account.windows.length > 0 ? (
         <div className="ccp-windows">
@@ -325,31 +402,6 @@ function AccountCard({ account, view }: { account: PanelAccountView; view: Panel
               resetsLabel={text('resets')}
             />
           ))}
-        </div>
-      ) : null}
-
-      {monthly !== undefined ? (
-        <div className="ccp-block">
-          <h4 className="ccp-blockTitle">{text('credits')}</h4>
-          <div className="ccp-tiles">
-            <Tile label={text('monthlyLimit')} value={monthly.limit} />
-            <Tile label={text('monthlyUsed')} value={monthly.used} />
-            <Tile label={text('remaining')} value={monthly.remaining} />
-            <Tile label={text('purchased')} value={monthly.purchased} />
-            <Tile label={text('free')} value={monthly.free} />
-          </div>
-        </div>
-      ) : null}
-
-      {account.stats.length > 0 ? (
-        <div className="ccp-block">
-          <h4 className="ccp-blockTitle">{text('usage')}</h4>
-          <p className="ccp-windowReset">{account.usagePeriod}</p>
-          <div className="ccp-tiles">
-            {account.stats.map((stat) => (
-              <Tile key={stat.label} label={text(stat.label)} value={stat.value} sub={stat.sub} title={stat.title} />
-            ))}
-          </div>
         </div>
       ) : null}
     </section>
@@ -530,6 +582,50 @@ function useFooterPricing(windows: CommandCodePriceTable['peakHours'] | undefine
   return { peak: period.peak, rate, switchText }
 }
 
+undefined
+/**
+ * The hover panel behind the footer card. A native `title` cannot be laid out —
+ * the browser wraps one string wherever it likes, so a card with three windows
+ * becomes two dense lines nobody scans. This draws the same figures as ROWS
+ * (label left, value right-aligned in tabular figures) in a themed popover,
+ * placed above the card, which sits at the bottom of the sidebar.
+ */
+function FooterHint({ rows, anchor }: { rows: PanelFootRow[]; anchor: HTMLElement | null }) {
+  const panelRef = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const panel = panelRef.current
+    if (anchor === null || panel === null) return
+    const margin = 12
+    const gap = 8
+    const rect = anchor.getBoundingClientRect()
+    const above = Math.max(0, rect.top - gap - margin)
+    const below = Math.max(0, window.innerHeight - margin - rect.bottom - gap)
+    // The room ABOVE a bottom-pinned card is almost always the generous side;
+    // drop below it only when that is cramped and the other is not.
+    const contentHeight = panel.offsetHeight
+    const showAbove = contentHeight > below && above > below
+    const maxHeight = Math.max(120, showAbove ? above : below)
+    const leftLimit = Math.max(margin, window.innerWidth - margin - panel.offsetWidth)
+    const top = showAbove
+      ? Math.max(margin, rect.top - gap - Math.min(contentHeight, maxHeight))
+      : Math.min(rect.bottom + gap, window.innerHeight - margin - 40)
+    panel.style.left = `${Math.min(Math.max(margin, rect.left), leftLimit)}px`
+    panel.style.top = `${top}px`
+    panel.style.maxHeight = `${maxHeight}px`
+  }, [anchor, rows])
+
+  return (
+    <div ref={panelRef} className="ccp-hintPop" role="tooltip">
+      {rows.map((row) => (
+        <div className="ccp-hintRow" key={row.label}>
+          <span className="ccp-hintLabel">{row.labelText}</span>
+          <span className={row.warn ? 'ccp-hintValue ccp-hintValueWarn' : 'ccp-hintValue'}>{row.value}</span>
+        </div>
+      ))}
+    </div>
+  )
+}
+
 /**
  * The sidebar footer card, registered into `sidebar.footer.action` — the list
  * the shell renders in the foot area directly ABOVE the Settings seat, so the
@@ -567,6 +663,23 @@ export function CommandCodeFooterEntry(props: CommandCodeFooterEntryProps) {
     return startAutoRefresh()
   }, [visible, startAutoRefresh])
 
+  // Every hook runs before ANY early return. The card returns null while the
+  // quota surface is hidden, so a hook below that return exists on one render
+  // and not the next: hiding the card then showing it again changed the hook
+  // count and React threw #310 (`Rendered more hooks than during the previous
+  // render`). The slot shell contains that crash by dropping the entry, which
+  // is why the card vanished for good instead of blinking — the auto refresh
+  // re-rendered it every 2 minutes until one render crossed the boundary.
+  //
+  // The visible card is the whole trigger, so its figures cannot ride a
+  // native `title`: that string is one paragraph the browser wraps as it
+  // likes. The hover panel instead lays every window out as its own row.
+  const [hovered, setHovered] = useState(false)
+  const [focused, setFocused] = useState(false)
+  const [anchor, setAnchor] = useState<HTMLElement | null>(null)
+  const attachAnchor = useCallback((node: HTMLButtonElement | null) => { setAnchor(node) }, [])
+  const hintId = useId()
+
   if (!visible) return null
 
   const text = (key: PanelKey): string => view.text[key] ?? key
@@ -585,9 +698,10 @@ export function CommandCodeFooterEntry(props: CommandCodeFooterEntryProps) {
   const anyCaution = !anyWarn && view.footerBars.some((bar) => bar.barPercent >= CAUTION_THRESHOLD)
   const isInvalidKey = view.selected?.mark === 'invalidKey'
   const isCoolingDown = view.selected?.mark === 'coolingDown'
-  // The tooltip doubles as the accessible name; it always begins with the
-  // visible title, so the label the user reads is contained in the name.
-  const title = pricing !== undefined ? `${view.footTitle} · ${pricing.rate} · ${pricing.switchText}` : view.footTitle
+  // The panel is a sidebar surface: on the 56px rail there is no room for it.
+  const showHint = visible && props.wide && (hovered || focused)
+  // The accessible name still carries every figure — AT text, not a layout.
+  const ariaLabel = pricing !== undefined ? `${view.footTitle} · ${pricing.rate} · ${pricing.switchText}` : view.footTitle
 
   if (!props.wide) {
     const railDotClass = anyWarn || isInvalidKey
@@ -599,8 +713,8 @@ export function CommandCodeFooterEntry(props: CommandCodeFooterEntryProps) {
       <button
         type="button"
         className="ccp-railButton"
-        aria-label={title}
-        title={title}
+        aria-label={ariaLabel}
+        title={ariaLabel}
         onClick={() => props.open()}
       >
         <Ring percent={ringBar?.barPercent ?? 0} warn={ringWarn || isInvalidKey} caution={ringCaution || isCoolingDown} dashed={view.noKey} size={18} />
@@ -622,14 +736,23 @@ export function CommandCodeFooterEntry(props: CommandCodeFooterEntryProps) {
         ? 'ccp-foot ccp-footUnconfigured'
         : 'ccp-foot'
   const hasSpanRow = gridBars.length === 1
+  // The hero leads with the balance left, so it exists whenever EITHER figure
+  // does: an account whose billing balance never arrived still gets the dash
+  // plus today's spend rather than losing the row altogether.
+  const hasHero = view.remaining !== '' || view.todayCost !== ''
 
   return (
+    <>
     <button
       type="button"
       className={cardClass}
-      aria-label={title}
-      aria-describedby={showPricing ? pricingId : undefined}
-      title={title}
+      aria-label={ariaLabel}
+      aria-describedby={[showPricing ? pricingId : '', view.footRows.length > 0 ? hintId : ''].filter(Boolean).join(' ') || undefined}
+      ref={attachAnchor}
+      onPointerEnter={() => setHovered(true)}
+      onPointerLeave={() => setHovered(false)}
+      onFocus={() => setFocused(true)}
+      onBlur={() => setFocused(false)}
       onClick={() => props.open()}
     >
       <span className="ccp-footTop">
@@ -658,6 +781,26 @@ export function CommandCodeFooterEntry(props: CommandCodeFooterEntryProps) {
         ) : null}
       </span>
 
+      {/* Two figures, one line: what is LEFT leads at full size, today's spend
+          follows a size down. Tokens left the card for the hover panel, so the
+          row no longer competes for the right edge. */}
+      {hasHero ? (
+        <span className="ccp-footHero">
+          {view.remaining !== '' ? (
+            <span className="ccp-footHeroMain">
+              <span className={view.remainingReported ? 'ccp-footHeroCost' : 'ccp-footHeroCost ccp-footHeroCostMuted'}>{view.remaining}</span>
+              <span className="ccp-footHeroTag">{text('remainingSpend')}</span>
+            </span>
+          ) : null}
+          {view.todayCost !== '' ? (
+            <span className="ccp-footHeroToday">
+              <span className="ccp-footHeroTodayCost">{view.todayCost}</span>
+              <span className="ccp-footHeroTag">{text('todaySpend')}</span>
+            </span>
+          ) : null}
+        </span>
+      ) : null}
+
       {gridBars.length > 0 ? (
         <span className="ccp-footGrid">
           {gridBars.map((bar) => {
@@ -684,12 +827,23 @@ export function CommandCodeFooterEntry(props: CommandCodeFooterEntryProps) {
                 <span className="ccp-footBar">
                   <span className={fillClass} style={{ transform: `scaleX(${scale})` }} />
                 </span>
-                {!spanFull && bar.detail !== '' ? <span className="ccp-footAmount">{bar.detail}</span> : null}
+                {/* With a hero row present, keep the 2-col bars cleanly to 2
+                    lines (label/pct + bar); remaining dollars stay in the
+                    hover panel so the card keeps generous breathing room. */}
+                {!hasHero ? (
+                  bar.remaining !== '' ? (
+                    <span className={spanFull ? 'ccp-footAmount ccp-footRemaining' : 'ccp-footAmount'}>{bar.remaining}</span>
+                  ) : !spanFull && bar.detail !== '' ? (
+                    <span className="ccp-footAmount">{bar.detail}</span>
+                  ) : null
+                ) : null}
               </span>
             )
           })}
         </span>
       ) : null}
     </button>
+    {showHint ? <FooterHint rows={view.footRows} anchor={anchor} /> : null}
+    </>
   )
 }

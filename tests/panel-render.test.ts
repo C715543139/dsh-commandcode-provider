@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { register } from 'node:module'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -135,4 +136,176 @@ test('用量面板渲染失败时仍显示提示并可返回会话', t => {
   closePanel(panel)
   assert.equal(closed, 1)
   act(() => { panel.unmount() })
+})
+
+
+/**
+ * Source facts for the hook-order contract.
+ *
+ * A component that returns early and THEN calls a hook renders a different
+ * number of hooks depending on the branch, so React throws #310 (`Rendered
+ * more hooks than during the previous render`) the moment the branch flips.
+ * The slot shell contains that crash by dropping the entry — the surface does
+ * not blink, it disappears for good. The quota card hit exactly this: it
+ * returned null while hidden, with three `useState`, a `useCallback` and a
+ * `useId` below that return, so hiding then showing it killed the card.
+ *
+ * `react-test-renderer` did NOT reproduce the crash here (its `update()` kept
+ * the render green on the buggy source), so a render-based regression test
+ * would have been a false green. This is a static read of the component
+ * body instead: it fails on the buggy shape without depending on React's
+ * runtime strictness.
+ */
+const PANEL_VIEW_SOURCE = readFileSync(new URL('../src/client/panel-view.tsx', import.meta.url), 'utf8')
+
+/** A `useXxx(` call in value position, excluding type-only mentions and JSX props. */
+const HOOK_CALL_RE = /\buse[A-Z][A-Za-z0-9]*\s*[(<]/u
+
+/**
+ * Every `export function Component(...)` body in `panel-view.tsx`, as
+ * `{ name, lines }` — brace-balanced so a nested function's hooks are not
+ * attributed to the component that contains it.
+ */
+function componentBodies(source: string): Array<{ name: string, lines: string[] }> {
+  const bodies: Array<{ name: string, lines: string[] }> = []
+  const starts = [...source.matchAll(/^export function ([A-Z][A-Za-z0-9]*)\(/gmu)]
+  for (const start of starts) {
+    const open = source.indexOf('{', start.index)
+    if (open < 0) continue
+    let depth = 0
+    for (let at = open; at < source.length; at++) {
+      if (source[at] === '{') depth++
+      else if (source[at] === '}') {
+        depth--
+        if (depth === 0) {
+          bodies.push({ name: start[1]!, lines: source.slice(open, at + 1).split('\n') })
+          break
+        }
+      }
+    }
+  }
+  return bodies
+}
+
+test('no component in the quota panel calls a hook after an early return (React #310 guard)', () => {
+  const offenders: string[] = []
+  for (const body of componentBodies(PANEL_VIEW_SOURCE)) {
+    // Only a TOP-LEVEL return ends a render; one nested in a callback or a JSX
+    // branch does not change this render's hook count. A single-line guard
+    // (`if (!visible) return null`) is just as fatal as a bare `return`, and it
+    // is the shape this component actually used — matching only `^return` is
+    // what made the first version of this guard green on the buggy source.
+    let returned = false
+    let depth = 0
+    for (const line of body.lines) {
+      const atTopLevel = depth === 1
+      const trimmed = line.trim()
+      const returnsHere = atTopLevel && /^(?:if\s*\([^)]*\)\s*)?return\b/u.test(trimmed)
+      // Count braces BEFORE branching on this line: a `continue` here would skip
+      // the bookkeeping and desynchronize every later line's depth.
+      const opens = [...line].filter((ch) => ch === '{').length
+      const closes = [...line].filter((ch) => ch === '}').length
+      if (returnsHere) {
+        if (returned) { depth += opens - closes; break }
+        returned = true
+      } else if (returned && atTopLevel && HOOK_CALL_RE.test(trimmed)) {
+        offenders.push(`${body.name}: ${trimmed.slice(0, 80)}`)
+      }
+      depth += opens - closes
+    }
+  }
+  assert.deepEqual(offenders, [], 'a hook below an early return makes the hook count branch-dependent')
+})
+
+test('footer card and quota panel render today spend and tokens when todayUsage is present', t => {
+  t.mock.method(Date, 'now', () => Date.parse('2026-12-10T01:30:00Z'))
+  const report = {
+    accounts: [{
+      id: 'acc-1',
+      label: 'Default',
+      configured: true,
+      active: true,
+      mark: '',
+      cooldownUntil: 0,
+      report: {
+        failures: [],
+        plan: { planId: 'pro', name: 'Pro', status: 'active', monthlyCredits: 50, currentPeriodStart: 0, currentPeriodEnd: 0 },
+        todayUsage: {
+          totalCount: 60,
+          completedCount: 60,
+          failedCount: 0,
+          totalCost: 0.2631,
+          totalCredits: 0.26,
+          totalTokensIn: 3_380_000,
+          totalTokensOut: 64_000,
+          successRate: 100,
+          periodBasis: 'billing-period',
+          periodStart: Date.parse('2026-12-09T16:00:00.000Z'),
+        },
+      },
+    }],
+  }
+  const baseProps = {
+    ...props(() => {}),
+    useCommandCodePanelMode: <T,>(select: (mode: 'quota' | 'analysis') => T) => select('quota'),
+    useCommandCodeUsage: <T,>(select: (state: import('../src/client/usage.ts').UsagePageState) => T) =>
+      select({ status: 'ready', report, error: undefined, fetchedAt: Date.now() }),
+    useCommandCodeSettings: <T,>(select: (state: SettingsPageState) => T) =>
+      select({ sidebarQuota: true, anyAccountConfigured: true } as SettingsPageState),
+    useCommandCodePrices: <T,>(select: (state: import('../src/client/prices.ts').SessionCostPricesState) => T) =>
+      select({ status: 'ready', table: { models: [], peakHours: [[1, 4]] }, error: undefined }),
+  }
+  let footer!: ReactTestRenderer
+  act(() => { footer = create(createElement(CommandCodeFooterEntry, { ...baseProps, wide: true })) })
+  t.after(() => act(() => { footer.unmount() }))
+  // The plan arrived without the billing balance: the card leads with the dash
+  // (muted, never an invented $0.00) and today's spend follows it.
+  assert.deepEqual(footer.root.findByProps({ className: 'ccp-footHeroCost ccp-footHeroCostMuted' }).children, ['—'])
+  assert.deepEqual(footer.root.findAllByProps({ className: 'ccp-footHeroTag' }).map((node) => node.children), [['Remaining'], ["Today's spend"]])
+  assert.deepEqual(footer.root.findByProps({ className: 'ccp-footHeroTodayCost' }).children, ['$0.26'])
+  assert.equal(footer.root.findAllByProps({ className: 'ccp-footHeroTokens' }).length, 0, 'tokens leave the card for the hover panel')
+  assert.equal(footer.root.findAllByProps({ className: 'ccp-footAmount' }).length, 0, 'Option B keeps 2-col bars to 2 lines when the hero is present')
+
+  let panel!: ReactTestRenderer
+  act(() => { panel = create(createElement(CommandCodePanel, baseProps)) })
+  t.after(() => act(() => { panel.unmount() }))
+  const json = JSON.stringify(panel.toJSON())
+  assert.match(json, /Today's usage/)
+  assert.match(json, /\$0\.2631/)
+  assert.match(json, /3\.4M/)
+
+  // When both todayUsage and billing-period usage exist, the card renders one
+  // compact block with a Today / Period segmented toggle instead of two stacked blocks.
+  const bothReport = {
+    accounts: [{
+      ...report.accounts[0]!,
+      report: {
+        ...report.accounts[0]!.report,
+        usage: {
+          totalCount: 120,
+          completedCount: 119,
+          failedCount: 1,
+          totalCost: 12.34,
+          totalCredits: 12.34,
+          totalTokensIn: 10_000_000,
+          totalTokensOut: 500_000,
+          successRate: 99.2,
+          periodBasis: 'billing-period',
+        },
+      },
+    }],
+  }
+  act(() => {
+    panel.update(createElement(CommandCodePanel, {
+      ...baseProps,
+      useCommandCodeUsage: <T,>(select: (state: import('../src/client/usage.ts').UsagePageState) => T) =>
+        select({ status: 'ready', report: bothReport, error: undefined, fetchedAt: Date.now() }),
+    }))
+  })
+  assert.equal(panel.root.findAllByProps({ className: 'ccp-hero' }).length, 1)
+  const segButtons = panel.root.findAll((node) => node.type === 'button' && String(node.props.className).includes('ccp-segBtn'))
+  assert.equal(segButtons.length, 2)
+  assert.match(JSON.stringify(panel.toJSON()), /\$0\.2631/)
+  act(() => { segButtons[1]!.props.onClick() })
+  assert.match(JSON.stringify(panel.toJSON()), /\$12\.3400/)
 })

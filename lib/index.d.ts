@@ -55,7 +55,7 @@ declare const DEFAULT_MAX_OUTPUT_TOKENS = 131072;
 type GenerateOptions$1 = Omit<GenerateOptions, 'purpose'> & {
   purpose?: string;
 };
-declare const COMMAND_CODE_CLI_VERSION = "1.94.0";
+declare const COMMAND_CODE_CLI_VERSION = "1.96.1";
 declare const DEFAULT_API_BASE = "https://api.commandcode.ai";
 /**
  * The output budget this bundle asks for, and the ceiling it will never exceed.
@@ -387,6 +387,8 @@ type UsageBlockReason = 'invalid-key' | 'service-unavailable' | 'invalid-respons
 interface CommandCodeUsageReport {
   account?: CommandCodeAccount;
   usage?: CommandCodeUsage;
+  /** Official today-so-far summary (`[local 00:00, now)`); omitted when unconfirmed. */
+  todayUsage?: CommandCodeUsage;
   credits?: CommandCodeCredits;
   plan?: CommandCodePlan;
   /** Endpoint failures degrade the report instead of failing it. */
@@ -412,6 +414,23 @@ interface CommandCodeUsageReport {
 type SessionTitleEffort = 'off' | 'low' | 'inherit';
 declare class CommandCodeAdapter<C extends CommandCodeConnectionOptions = CommandCodeConnectionOptions> extends LlmAdapter {
   private readonly deps;
+  /**
+   * Read both catalog views and merge them into one routing list.
+   *
+   * `/provider/v1/models` is the routing view: it is the model list this
+   * adapter's plan filter, context and output budgets are keyed by, but since
+   * command-code@1.82.4 it carries NO capability fields. `reasoningEfforts`,
+   * `inputModalities`, `minimumPlan` and `zdr` live only in
+   * `?view=client` — the view the official CLI itself consumes (its own
+   * `getSupportedEfforts()` resolves through it), so it is the authoritative
+   * source for what the picker may offer.
+   *
+   * Only the fields this adapter reads are copied across, and only for ids the
+   * routing view already lists: the client view also carries retired `hidden`
+   * rows, which must not enter the picker. A failed capability read is not a
+   * failed catalog: the routing rows still serve, and every capability falls
+   * back to its snapshot (`KNOWN_EFFORTS` etc.) exactly as before.
+   */
   private readonly gatewayFacts;
   private readonly fetchImpl;
   private readonly resolveAttachments;
@@ -544,8 +563,9 @@ declare class CommandCodeAdapter<C extends CommandCodeConnectionOptions = Comman
    *   neither the ` (CC)` marker nor a `modelNames` override. The settings-page
    *   catalog endpoint and the model-analytics reader need the ORIGINAL name for
    *   their dropdowns/reports, so the custom display name stays confined to the
-   *   model picker (issue #121). Optional so the host's `_provider`-only call
-   *   keeps its shape.
+   *   model picker (issue #121); a name shared by multiple ids gets its
+   *   disambiguating id suffix (issue #149). Optional so the host's
+   *   `_provider`-only call keeps its shape.
    */
   listModels(provider: string, opts?: {
     unfiltered?: boolean;
@@ -731,7 +751,9 @@ declare class CommandCodeAdapter<C extends CommandCodeConnectionOptions = Comman
    * 60 s), not the catalog's 10 s probe budget, because on a slow link a 10 s
    * cap made every account query time out while chat kept working.
    */
-  getUsage(apiKey?: string, capturedConnection?: C): Promise<CommandCodeUsageReport>;
+  getUsage(apiKey?: string, capturedConnection?: C, usageOptions?: {
+    todaySince?: string | undefined;
+  }): Promise<CommandCodeUsageReport>;
   /**
    * Probe one account's real usage windows from `/alpha/billing/credits`. The
    * multi-account pool calls this when every account is marked exhausted: an
@@ -1969,6 +1991,8 @@ declare class AccountEnrollmentManager {
   private cleanup;
   private settings;
   private records;
+  /** 凭据是否真的已写入；读不到事实时按未写入处理（沿用原来的补偿判据）。 */
+  private keyStored;
   private change;
   private owned;
   private publish;
@@ -2076,7 +2100,7 @@ interface CommandCodeUsageDeps<C extends CommandCodeConnectionOptions = CommandC
    * programmatic setups, the service falls back to a single default-account
    * entry around `adapter.getUsage()`.
    */
-  reports?: () => Promise<CommandCodeAccountsReport>;
+  reports?: (todaySince?: string) => Promise<CommandCodeAccountsReport>;
   /**
    * Model-catalog source for the settings page's model editors. Absent, the
    * `models` endpoint answers an empty list — the page's editors degrade to
@@ -2118,7 +2142,7 @@ declare class CommandCodeUsageService<C extends CommandCodeConnectionOptions = C
    * `report.failures`); throws `MISSING_CREDENTIAL` when no key resolves, which
    * the Gateway folds into the failure branch the page renders as a hint.
    */
-  report(): Promise<CommandCodeAccountsReport>;
+  report(todaySince?: string): Promise<CommandCodeAccountsReport>;
   /**
    * The full model catalog for the settings page's model editors. The browser
    * never calls the Command Code API directly — the Host serves the catalog
@@ -2666,6 +2690,21 @@ interface Config {
    * `lang` is absent from a programmatically built config.
    */
   lang?: string;
+  /**
+   * Wire-protocol override (issue #145). Unset/`auto` keeps the shipped
+   * routing: billing and cache facts pick the transport, with the Provider API
+   * as the fallback. `'openai'` prefers `/provider/v1/chat/completions`,
+   * `'cli'` forces `/alpha/generate`, and `'messages'` forces the Anthropic
+   * Messages translation layer at `/provider/v1/messages`.
+   *
+   * The Messages endpoint is the one transport where a non-Claude model can
+   * leak DSML tool-call markup into its thinking block and lose every replayed
+   * thinking signature (issue #145), so this is the escape hatch a user needs
+   * in order to leave it without patching the plugin. It relaxes routing, not
+   * safety: the leak detectors fire on every transport, so switching here
+   * changes the failure mode, never whether a fabricated turn is rejected.
+   */
+  protocol?: 'auto' | 'cli' | 'openai' | 'messages';
 }
 /**
  * The Config schema: every field volatile except the composition-only `apiKey`

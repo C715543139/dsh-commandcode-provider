@@ -129,15 +129,15 @@ test('schema accepts multiple accounts with distinct rotation state', () => {
 })
 
 test('schema accepts a minimal report (failures only)', () => {
-  const value = wrap(makeAccount({ failures: ['/alpha/whoami: HTTP 500'] }))
+  const value = wrap(makeAccount({ failures: ['/v1/whoami: HTTP 500'] }))
   assert.deepEqual(usageReportSchema.parse(value), value)
 })
 
 test('schema accepts and preserves a blocked classification', () => {
-  const value = wrap(makeAccount({ failures: ['/alpha/whoami: HTTP 401'], blocked: 'invalid-key' }))
+  const value = wrap(makeAccount({ failures: ['/v1/whoami: HTTP 401'], blocked: 'invalid-key' }))
   assert.deepEqual(usageReportSchema.parse(value), value)
   assert.equal(usageReportSchema.parse(value).accounts[0]?.report.blocked, 'invalid-key')
-  const unreadable = wrap(makeAccount({ failures: ['/alpha/whoami: HTTP 200 returned an unreadable body'], blocked: 'invalid-response' }))
+  const unreadable = wrap(makeAccount({ failures: ['/v1/whoami: HTTP 200 returned an unreadable body'], blocked: 'invalid-response' }))
   assert.equal(usageReportSchema.parse(unreadable).accounts[0]?.report.blocked, 'invalid-response')
 })
 
@@ -227,8 +227,46 @@ test('the shared descriptor targets the commandcodeUsage service endpoint', () =
   assert.equal(USAGE_REPORT_DESCRIPTOR.namespace, 'commandcode')
   assert.equal(USAGE_REPORT_DESCRIPTOR.method, 'report')
   assert.deepEqual(USAGE_REPORT_DESCRIPTOR.invocation, { kind: 'direct' })
-  assert.deepEqual(USAGE_REPORT_DESCRIPTOR.parameters, [])
+  assert.equal(USAGE_REPORT_DESCRIPTOR.parameters.length, 1)
+  const param = USAGE_REPORT_DESCRIPTOR.parameters[0]
+  assert.equal(param?.name, 'todaySince')
+  assert.equal(param?.wire, 'todaySince')
+  assert.equal(param?.source, 'json')
+  assert.equal(param?.acceptsUndefined, true)
+  assert.equal(param?.codec.mode, 'strict')
+  if (param?.codec.mode === 'strict') {
+    const schema = param.codec.create()
+    assert.equal(schema.parse(undefined), undefined)
+    assert.equal(schema.parse('2026-12-09T16:00:00.000Z'), '2026-12-09T16:00:00.000Z')
+    for (const bad of ['2026-12-10T00:00:00+08:00', 1765209600000, 'not-a-date', null]) {
+      assert.throws(() => schema.parse(bad), /todaySince/)
+    }
+  }
   assert.equal(USAGE_REPORT_DESCRIPTOR.result.mode, 'strict')
+})
+
+test('schema round-trips optional todayUsage and stays compatible with legacy reports', () => {
+  const report = makeReport()
+  report.todayUsage = {
+    totalCount: 5,
+    totalCost: 0.2631,
+    successRate: 100,
+    completedCount: 5,
+    failedCount: 0,
+    totalTokensIn: 320_000,
+    totalTokensOut: 18_000,
+    totalCredits: 0.26,
+    periodBasis: 'billing-period',
+    periodStart: Date.parse('2026-12-09T16:00:00.000Z'),
+  }
+  const value = wrap(makeAccount(report))
+  assert.deepEqual(usageReportSchema.parse(value), value)
+  const legacy = usageReportSchema.parse(wrap(makeAccount(makeReport())))
+  assert.equal(Object.hasOwn(legacy.accounts[0]!.report, 'todayUsage'), false)
+  assert.throws(
+    () => usageReportSchema.parse(wrap(makeAccount({ ...report, todayUsage: { ...report.todayUsage!, totalCost: 'free' as unknown as number } }))),
+    /todayUsage\.totalCost/,
+  )
 })
 
 test('host and client contributions carry the same descriptor object', () => {

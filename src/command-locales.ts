@@ -29,6 +29,7 @@ export type CommandCodeCommandKey =
   | 'planLine'
   | 'planPeriodSuffix'
   | 'quotaModelLine'
+  | 'todayUsageHeader'
   | 'usageHeader'
   | 'requestsLine'
   | 'costLine'
@@ -66,6 +67,7 @@ export const commandcodeCommand: Record<LocaleId, Record<CommandCodeCommandKey, 
     planLine: '  📦 套餐    {name}{status}{period}',
     planPeriodSuffix: ' · 账期截止 {date}',
     quotaModelLine: '  🧮 额度按  {model} 的 {allowance}/月额度换算',
+    todayUsageHeader: '── 今日用量 ──────────────────────────',
     usageHeader: '── 请求 ──────────────────────────────',
     requestsLine: '  💬 请求    {n} 次 / 失败 {f}  成功率 {r}%',
     costLine: '  💰 花费    {money}  ({credits} credits)',
@@ -102,6 +104,7 @@ export const commandcodeCommand: Record<LocaleId, Record<CommandCodeCommandKey, 
     planLine: '  📦 Plan     {name}{status}{period}',
     planPeriodSuffix: ' · period ends {date}',
     quotaModelLine: '  🧮 Quotas   expressed in {model} usage ({allowance}/mo)',
+    todayUsageHeader: '── Today ─────────────────────────────',
     usageHeader: '── Requests ──────────────────────────',
     requestsLine: '  💬 Requests {n} / failed {f}  success rate {r}%',
     costLine: '  💰 Spend    {money}  ({credits} credits)',

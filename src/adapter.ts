@@ -9,9 +9,8 @@
  * `/provider/v1/messages`),
  * message conversion and the pre-stream account rotation loop. 目录、发布与
  * 上限事实由 ./gateway-facts.ts 持有，本适配器只消费单次调用的独立快照。 已连接响应的读取与收束由 ./stream-response.ts 负责。
- * The wire protocol is
- * reverse-engineered (command-code@1.28.4, re-verified through 1.73.0);
- * docs/agent-reference/adapter-protocol.md holds the full protocol record.
+ * The wire protocol is reverse-engineered from official Command Code releases
+ * and pinned by `tests/adapter.test.ts`.
  *
  * The adapter is deliberately free of cordis/schemastery: it receives a
  * per-request options thunk and an API-key resolver from the plugin entry
@@ -25,7 +24,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { IDENTITY_ENCODING_HEADER } from './response-encoding.ts'
 import { MAX_TIMEOUT_SECONDS } from './timeout-limits.ts'
 import { modelIsVisible } from './model-visibility.ts'
-import { effectiveModelName } from './model-names.ts'
+import { disambiguatedModelNames, effectiveModelName } from './model-names.ts'
 import { effectiveContextWindow } from './context-window.ts'
 import { applyMaxOutputTokens, omitOutputTokens, MAX_OUTPUT_TOKEN_LIMIT } from './output-budget.ts'
 import { readableErrorText } from './readable-error.ts'
@@ -72,10 +71,13 @@ import { boundTraceText, openStreamTrace } from './stream-trace.ts'
 import { openRequestTiming, type RequestTiming, type RequestTimingSink } from './request-timing.ts'
 import { THROTTLED_CODE } from './transient-retry.ts'
 import { isRecord, numberValue, stringValue, recordOrEmpty } from './wire-guards.ts'
+import { apiRoute, fallBackToLegacyApiRoutes } from './api-routes.ts'
+import { isUtcIsoDatetime, localDayStartIso } from './wire-shared.ts'
 
 import {
   KNOWN_EFFORTS,
   KNOWN_IMAGE_MODELS,
+  KNOWN_THINKING_MODELS,
   capabilityDescription,
   compareByPlan,
   modelBadge,
@@ -86,7 +88,7 @@ import {
   type CommandCodeBillingAccess,
 } from './capabilities.ts'
 
-import { GatewayFacts, catalogModelMaxTokens, modelOutputTokenLimit, learnedOutputLimit, outputCeilingRefusal, type CommandCodeModel } from './gateway-facts.ts'
+import { GatewayFacts, catalogModelMaxTokens, mergeCapabilityView, modelOutputTokenLimit, learnedOutputLimit, outputCeilingRefusal, type CommandCodeModel } from './gateway-facts.ts'
 export { DEFAULT_MAX_OUTPUT_TOKENS, MODEL_CATALOG_TTL_MS } from './gateway-facts.ts'
 
 // Producers own the newer engine's purpose registry. A forwarding adapter must
@@ -155,7 +157,29 @@ type GenerateOptions = Omit<HarnessGenerateOptions, 'purpose'> & { purpose?: str
 // None of it reaches this adapter's route, headers or chat body: the
 // `x-command-code-version` bump is the whole wire-side change. The three new
 // catalog rows and the one retirement are snapshot data in `./capabilities.ts`.
-export const COMMAND_CODE_CLI_VERSION = '1.94.0'
+//
+// The 2026-12-05 move to 1.95.0 is the ROUTE MIGRATION release: every `/alpha/*`
+// literal became `/v1/*` ("The CLI now calls the API at /v1"), with the base URL
+// unchanged. Measured the same day: both prefixes answer on api.commandcode.ai,
+// so the plugin now speaks `/v1` and falls back to `/alpha` once if a base URL
+// 404s the CLI route — see ./api-routes.ts. The other 1.95.0 feature is
+// Agent Plugins (skills and MCP servers loaded from `cmd plugins` or
+// `--plugin-dir`), which never reaches this adapter, and the catalog moved by
+// one stealth preview only (`stealth/tinsel-alpha:free`).
+//
+// The 2026-12-07 move to 1.96.0 is the "Go plan updates" release: no route,
+// header or chat-body change. The catalog effects are snapshot data in
+// `./capabilities.ts` and `./model-prices.ts` — `subquadratic/subq-savant-1.4`
+// became Go-free (`$0/$0` cache `$0`), and `stealth/tinsel-alpha:free` gained
+// its bundle-level registry row (1.05M context, image input, no effort tiers,
+// `zdr: false`).
+//
+// The 2026-12-09 move to 1.96.1 adds `/effort off` for the three MiMo V2.6
+// models (`["off", "high"]`) and registers `stealth/crux-alpha:free` (`1.05M`,
+// text + image, `["off", "high"]`, `zdr: false`) with no route, header or
+// chat-body change. Live catalog rows for `meta/muse-ember-1.1{,:free}` and
+// the `subquadratic/subq-savant-1.4{,:free}` split land in `./capabilities.ts`.
+export const COMMAND_CODE_CLI_VERSION = '1.96.1'
 export const DEFAULT_API_BASE = 'https://api.commandcode.ai'
 
 /**
@@ -706,6 +730,14 @@ export function resolveAuthFileApiKey(): string | undefined {
 // thinking-mode contract requires the previous chain of thought to be passed
 // back whenever tool calls are in play (issue #34). Only tool calls with a
 // paired tool result are replayed on both transports.
+//
+// A thinking model ALSO needs a reasoning part on every earlier assistant
+// message, not only on the turns that call tools: a turn recorded before a
+// mid-session model switch — or by a non-reasoning model — carries none, and
+// the gateway then refuses the whole request (issue #144). The two transports
+// that can satisfy that (the CLI's content parts and Chat Completions'
+// `reasoning_content`) fill the gap with a placeholder; see
+// {@link MISSING_REASONING_PLACEHOLDER}.
 // ---------------------------------------------------------------------------
 
 /** The tool result one `role: 'tool'` message answers. */
@@ -1216,10 +1248,20 @@ async function imageToCommandCode(
 interface MessageCodec {
   encodeImage: (ref: ImageAttachmentRef, readImage: ReadRequestImage) => Promise<unknown>
   encodeUser: (parts: unknown[]) => unknown
+  /**
+   * `reasoningRequired` is true when the TARGET model insists on a reasoning
+   * part for every earlier assistant message (see {@link isReasoningModel}).
+   * The CLI and Chat Completions codecs then synthesize one for a payload turn
+   * that recorded none; the Messages codec ignores it, because the endpoint
+   * silently drops a `thinking` block that has no recorded signature, so
+   * synthesizing one there would be lost work (measured 2026-12-08: HTTP 200,
+   * block discarded at the gateway).
+   */
   encodeAssistant: (
     message: Extract<RequestMessage, { role: 'assistant' }>,
     paired: ReadonlySet<string>,
     wireIds: ReadonlyMap<string, string>,
+    reasoningRequired: boolean,
   ) => unknown | undefined
   encodeTool: (
     result: ToolResultView,
@@ -1239,29 +1281,102 @@ interface MessageCodec {
 }
 
 /**
- * The signature recorded for the reasoning block at `position` of a
- * historical assistant message, or undefined when the message was produced
- * by another route or an older plugin version.
+ * The replay metadata recorded for the reasoning block at `position`, or
+ * undefined when the block cannot be replayed as a thinking block.
+ *
+ * The signature is the part that must survive the round trip: the endpoint
+ * silently discards a replayed `thinking` block without one. The envelope is
+ * adapter-private, so every field is validated before it is trusted — a
+ * mismatched protocol, a block count that does not line up with the message
+ * content, or an entry that is not a signed reasoning block all mean "no
+ * metadata", and the caller omits the reasoning instead of attaching a
+ * signature to the wrong block. This mirrors the validation
+ * `@deepseek-ai/dsh-llm-deepseek` applies to its own envelope.
+ *
+ * `redacted` marks an Anthropic `redacted_thinking` passthrough: its
+ * `signature` is the gateway's opaque encrypted payload, and the wire branch
+ * that sends it back is `redacted_thinking`, not `thinking`.
  */
-function messagesSignatureAt(
+function messagesReasoningAt(
   message: Extract<RequestMessage, { role: 'assistant' }>,
   position: number,
-): string | undefined {
+): { signature: string; redacted: boolean } | undefined {
   const replay = message.source?.replayState
-  if (!isRecord(replay) || !Array.isArray(replay.blocks)) return undefined
+  if (!isRecord(replay)) return undefined
+  const response = isRecord(replay.response) ? replay.response : undefined
+  if (response?.protocol !== 'messages') return undefined
+  if (!Array.isArray(replay.blocks)) return undefined
+  // DSH drops the whole envelope when the lengths disagree, so a mismatch here
+  // means the metadata belongs to a different block layout.
+  if (replay.blocks.length !== message.content.length) return undefined
   const entry = replay.blocks[position]
-  return isRecord(entry) ? stringValue(entry.signature) : undefined
+  if (!isRecord(entry) || entry.type !== 'reasoning') return undefined
+  const signature = stringValue(entry.signature)
+  if (signature === undefined || signature === '') return undefined
+  return { signature, redacted: entry.redacted === true }
 }
+
+/**
+ * Whether the routed model reads a reasoning part back from history.
+ *
+ * Selectable efforts (`KNOWN_EFFORTS`) and automatic thinking
+ * (`KNOWN_THINKING_MODELS`) both mean the gateway rebuilds the model's request
+ * from the replayed parts. An id in neither map answers false: the placeholder
+ * below is a compatibility shim, and sending it to a model whose contract we do
+ * not know would be guessing.
+ */
+function isReasoningModel(modelId: string | undefined, liveLevels?: readonly string[] | null): boolean {
+  if (modelId === undefined || modelId === '') return false
+  // A gateway-served answer replaces the effort snapshot wholesale: levels
+  // mean it reasons on request, and an explicit `null`/empty list means it
+  // publishes no selectable effort — consulting `KNOWN_EFFORTS` again would
+  // resurrect snapshot levels the gateway no longer serves, disagreeing with
+  // `resolveModel()` and `effortOnWire()`. Automatic thinking is a separate
+  // fact, so `KNOWN_THINKING_MODELS` still applies either way.
+  if (liveLevels !== undefined) {
+    return (liveLevels !== null && liveLevels.length > 0) || KNOWN_THINKING_MODELS.has(modelId)
+  }
+  if (KNOWN_THINKING_MODELS.has(modelId)) return true
+  const efforts = KNOWN_EFFORTS[modelId]
+  return Array.isArray(efforts) && efforts.length > 0
+}
+
+/**
+ * The reasoning text replayed for an earlier assistant turn that carries a
+ * payload (text or a tool call) but recorded no reasoning — issue #144.
+ *
+ * A thinking model refuses the WHOLE request when any earlier assistant
+ * message arrives without one (`Missing required parameter:
+ * 'messages[N].reasoning_content'`). A turn produced before a mid-session
+ * model switch — or by a non-reasoning model — can never be re-derived, so
+ * without this the conversation was fatal and only a new session recovered.
+ *
+ * This is a COMPATIBILITY SHIM, not upstream parity: the official CLI's
+ * `toWireMessages` (command-code@1.95.0) also emits a reasoning part only for
+ * a `thinking` block and synthesizes nothing, so an upstream session hits the
+ * same 400 (rashidrazak/opencode-cmd-provider#334). It is gated on
+ * {@link isReasoningModel} so a non-reasoning model never receives a field its
+ * contract does not mention, and it is never used on the Messages transport,
+ * where an unsigned `thinking` block is silently dropped by the endpoint
+ * rather than replayed.
+ */
+const MISSING_REASONING_PLACEHOLDER = '(no reasoning recorded for this earlier turn)'
 
 /**
  * The common pairing and image-carrier ordering for both transports. Each
  * codec owns its wire shape: CLI content blocks and Chat Completions
  * reasoning/tool calls differ beyond the image envelope.
+ *
+ * `reasoningRequired` is the per-request half of the #144 shim: true when the
+ * TARGET model needs a reasoning part on every earlier assistant message the
+ * gateway reads back, in which case the codecs that can satisfy it synthesize
+ * one. See {@link MISSING_REASONING_PLACEHOLDER}.
  */
 async function convertMessages(
   messages: readonly RequestMessage[],
   readImage: ReadRequestImage | undefined,
   codec: MessageCodec,
+  reasoningRequired: boolean,
 ): Promise<unknown[]> {
   const out: unknown[] = []
   const { ids: paired, names: toolNames } = pairedToolCalls(messages)
@@ -1308,7 +1423,7 @@ async function convertMessages(
 
     if (message.role === 'assistant') {
       flushPendingImages()
-      const assistant = codec.encodeAssistant(message, paired, wireIds)
+      const assistant = codec.encodeAssistant(message, paired, wireIds, reasoningRequired)
       if (assistant !== undefined) out.push(assistant)
       continue
     }
@@ -1331,19 +1446,33 @@ const ccMessageCodec: MessageCodec = {
   carriesToolResultMedia: false,
   encodeImage: imageToCommandCode,
   encodeUser: (parts) => ({ role: 'user', content: parts }),
-  encodeAssistant: (message, paired, wireIds) => {
+  encodeAssistant: (message, paired, wireIds, reasoningRequired) => {
     const parts: unknown[] = []
+    let hasPayload = false
+    let hasReasoning = false
     for (const block of message.content) {
-      if (block.type === 'text') parts.push({ type: 'text', text: block.text })
-      else if (block.type === 'reasoning') parts.push({ type: 'reasoning', text: block.text })
-      else if (block.type === 'tool-call' && paired.has(block.id)) {
+      if (block.type === 'text') {
+        parts.push({ type: 'text', text: block.text })
+        hasPayload = true
+      } else if (block.type === 'reasoning') {
+        // An empty reasoning part can only buy a refusal, so it counts as
+        // "no reasoning recorded" and the #144 shim below covers it.
+        if (block.text !== '') {
+          parts.push({ type: 'reasoning', text: block.text })
+          hasReasoning = true
+        }
+      } else if (block.type === 'tool-call' && paired.has(block.id)) {
         parts.push({
           type: 'tool-call',
           toolCallId: wireIds.get(block.id) ?? block.id,
           toolName: block.name,
           input: recordOrEmpty(block.arguments),
         })
+        hasPayload = true
       }
+    }
+    if (reasoningRequired && hasPayload && !hasReasoning) {
+      parts.unshift({ type: 'reasoning', text: MISSING_REASONING_PLACEHOLDER })
     }
     return parts.length > 0 ? { role: 'assistant', content: parts } : undefined
   },
@@ -1363,8 +1492,9 @@ const ccMessageCodec: MessageCodec = {
 async function messagesToCC(
   messages: readonly RequestMessage[],
   readImage?: ReadRequestImage,
+  reasoningRequired = false,
 ): Promise<unknown[]> {
-  return convertMessages(messages, readImage, ccMessageCodec)
+  return convertMessages(messages, readImage, ccMessageCodec, reasoningRequired)
 }
 
 /**
@@ -1393,6 +1523,10 @@ async function imageToOpenAI(
  * converter intentionally DOES replay reasoning blocks as `reasoning_content`
  * on assistant messages. Only tool calls with a paired tool result are
  * replayed (same policy as the CLI path).
+ *
+ * A turn that recorded none is filled with {@link MISSING_REASONING_PLACEHOLDER}
+ * when the target model needs the field (issue #144); without that, one turn
+ * from a non-reasoning model made every later turn of the session fail.
  */
 const openAiMessageCodec: MessageCodec = {
   carriesToolResultMedia: false,
@@ -1403,7 +1537,7 @@ const openAiMessageCodec: MessageCodec = {
       ? { role: 'user', content: (parts[0] as { text: string }).text }
       : { role: 'user', content: parts }
   },
-  encodeAssistant: (message, paired, wireIds) => {
+  encodeAssistant: (message, paired, wireIds, reasoningRequired) => {
     const text = message.content
       .filter((block): block is Extract<ContentBlock, { type: 'text' }> => block.type === 'text')
       .map((block) => block.text)
@@ -1443,7 +1577,11 @@ const openAiMessageCodec: MessageCodec = {
       role: 'assistant',
       content: text !== '' ? text : (toolCalls.length > 0 ? null : ''),
     }
+    // #144: a thinking model wants the field on EVERY earlier assistant
+    // message, and this one has a payload but recorded none. The early return
+    // above leaves only shapes that carry text and/or tool calls.
     if (reasoning !== '') assistant.reasoning_content = reasoning
+    else if (reasoningRequired) assistant.reasoning_content = MISSING_REASONING_PLACEHOLDER
     if (toolCalls.length > 0) assistant.tool_calls = toolCalls
     return assistant
   },
@@ -1457,8 +1595,9 @@ const openAiMessageCodec: MessageCodec = {
 async function messagesToOpenAI(
   messages: readonly RequestMessage[],
   readImage?: ReadRequestImage,
+  reasoningRequired = false,
 ): Promise<unknown[]> {
-  return convertMessages(messages, readImage, openAiMessageCodec)
+  return convertMessages(messages, readImage, openAiMessageCodec, reasoningRequired)
 }
 
 // ---------------------------------------------------------------------------
@@ -1496,19 +1635,29 @@ function parseToolArguments(raw: string): Record<string, unknown> {
  * Convert harness messages to the Anthropic Messages request shape.
  *
  * Differences from the other two transports, all measured against the live
- * endpoint on 2026-09-29:
+ * endpoint on 2026-09-29 and re-measured on 2026-12-08:
  *
  * - Content is always a block array; there is no string shorthand, so a
  *   single-text user turn is still `{ role: 'user', content: [{type:'text'…}] }`.
  * - Tool results live in a `user` turn as `tool_result` blocks (not a
  *   `role: 'tool'` message) and may carry images natively, so no image is
  *   split into a separate user message here.
- * - A replayed `thinking` block is only valid WITH its `signature`: the
- *   endpoint answers `thinking.signature: Field required` without it, and
- *   `each thinking block must contain thinking` when the text is empty and
- *   the signature is blank. A reasoning block with no recorded signature is
- *   therefore dropped rather than sent — replaying it would fail the request,
- *   while omitting it is accepted (verified 200 both ways).
+ * - A replayed `thinking` block without its `signature` is SILENTLY DROPPED
+ *   by the endpoint, not rejected. The 2026-09-29 measurement recorded
+ *   `thinking.signature: Field required` here, but a re-run on 2026-12-08
+ *   returned HTTP 200 for both spellings: sending `{type:'thinking',
+ *   thinking, no signature}` and omitting the block entirely. A marker placed
+ *   only inside an unsigned block never reaches the model — it could not
+ *   repeat a codeword it had "seen" there, while the identical marker in a
+ *   `text` block was repeated back — so the block is discarded at the
+ *   gateway. Those lost signatures are the whole cost of this transport:
+ *   nothing in history is replayed, and the model loses that context with no
+ *   error to observe (issue #145). The provider therefore never sends an
+ *   unsigned `thinking` block, and never converts one to `text` either: a
+ *   signed block is replayed as `thinking`, and everything without a usable
+ *   signature is left out of the request — the omission rule documented on
+ *   `encodeAssistant` below. An empty thinking text with a blank signature is
+ *   likewise accepted (200, same run).
  * - The conversation must end with a user turn; the endpoint refuses an
  *   assistant prefill (`This model does not support assistant message
  *   prefill`), which `convertMessages` already guarantees for a tool loop.
@@ -1519,19 +1668,38 @@ const messagesMessageCodec: MessageCodec = {
   encodeUser: (parts) => ({ role: 'user', content: parts }),
   encodeAssistant: (message, paired, wireIds) => {
     const parts: unknown[] = []
-    let position = 0
-    for (const block of message.content) {
+    // Iterate with the content index rather than a separate counter: an
+    // unpaired tool call does not advance a counter, so a later reasoning
+    // block would read the wrong replay entry and lose its signature.
+    for (const [position, block] of message.content.entries()) {
       if (block.type === 'text') {
         parts.push({ type: 'text', text: block.text })
-        position++
         continue
       }
       if (block.type === 'reasoning') {
-        const signature = messagesSignatureAt(message, position)
-        if (signature !== undefined) {
-          parts.push({ type: 'thinking', thinking: block.text, signature })
+        // Only a block that goes back byte-identical to what the gateway sent
+        // is replayed: a signed one as `thinking`, a redacted one with its
+        // payload as `redacted_thinking`. Everything else is left out of the
+        // request rather than sent as `text`:
+        // - Unsigned reasoning: the endpoint silently discards an unsigned
+        //   `thinking` block (issue #145), so replaying one would lose the
+        //   reasoning with no error to observe, and sending it as assistant
+        //   prose would present the model's scratchpad as something it said.
+        //   The signature fixes above are what keep this path rare.
+        // - A `redacted_thinking` entry with no payload: the opaque payload is
+        //   the content, so there is nothing to preserve, and its stored text
+        //   is the `[Reasoning redacted]` display marker, which must never
+        //   become assistant prose.
+        const reasoning = messagesReasoningAt(message, position)
+        if (reasoning?.redacted === true) {
+          // Anthropic's opaque encrypted payload is not thinking text: it goes
+          // back as `redacted_thinking`, carrying the payload verbatim.
+          parts.push({ type: 'redacted_thinking', data: reasoning.signature })
+        } else if (reasoning !== undefined) {
+          // A signed block's text must stay byte-identical to what the gateway
+          // signed, so it is never normalized here.
+          parts.push({ type: 'thinking', thinking: block.text, signature: reasoning.signature })
         }
-        position++
         continue
       }
       if (block.type === 'tool-call' && paired.has(block.id)) {
@@ -1541,7 +1709,6 @@ const messagesMessageCodec: MessageCodec = {
           name: block.name,
           input: parseToolArguments(block.arguments),
         })
-        position++
       }
     }
     return parts.length > 0 ? { role: 'assistant', content: parts } : undefined
@@ -1565,7 +1732,10 @@ async function messagesToMessages(
   messages: readonly RequestMessage[],
   readImage?: ReadRequestImage,
 ): Promise<unknown[]> {
-  return convertMessages(messages, readImage, messagesMessageCodec)
+  // The Messages transport must never carry a synthesized `thinking` block. It
+  // has no recorded signature, and the endpoint silently drops an unsigned one
+  // (HTTP 200, block discarded — re-measured 2026-12-08; #144 assumed a 400).
+  return convertMessages(messages, readImage, messagesMessageCodec, false)
 }
 
 /** Connection facts resolved fresh per request by the plugin entry. */
@@ -1851,12 +2021,14 @@ interface CommandCodePlan {
 export type UsageBlockReason = 'invalid-key' | 'service-unavailable' | 'invalid-response' | 'network'
 
 /** Account endpoints fetched by one `getUsage()` run (see the classification there). */
-const USAGE_ENDPOINT_COUNT = 4
+const USAGE_ENDPOINT_COUNT = 5
 
 /** Everything the usage endpoints report, fetched together. */
 export interface CommandCodeUsageReport {
   account?: CommandCodeAccount
   usage?: CommandCodeUsage
+  /** Official today-so-far summary (`[local 00:00, now)`); omitted when unconfirmed. */
+  todayUsage?: CommandCodeUsage
   credits?: CommandCodeCredits
   plan?: CommandCodePlan
   /** Endpoint failures degrade the report instead of failing it. */
@@ -2072,9 +2244,9 @@ function classifyTotalFailure(
   failures: readonly string[],
   failed: readonly UsageEndpointFailure[],
 ): UsageBlockReason | undefined {
-  // Four endpoints are fetched (whoami, usage/summary, billing/credits,
-  // billing/subscriptions; the last may carry an orgId query, so the
-  // classification counts endpoints, not paths).
+  // Five endpoints are fetched (whoami, billing/credits, billing/subscriptions,
+  // billing-period usage/summary, and today's usage/summary; queries vary, so
+  // the classification counts endpoints, not paths).
   if (failures.length !== USAGE_ENDPOINT_COUNT) return undefined
   if (failed.every((item) => item.kind === 'http' && item.status === 401)) {
     return 'invalid-key'
@@ -2115,6 +2287,13 @@ interface GenerateCallFacts {
    * transport — an intent that is legal on one wire can be refused by another.
    */
   effortIntent: string | undefined
+  /**
+   * The gateway's own effort levels for this call's model, when the capability
+   * view was read: an array (possibly empty), or `null` when it serves none.
+   * Undefined leaves the snapshot in charge. Carried separately from
+   * {@link effortIntent} so a body builder can pair the two with its wire.
+   */
+  reasoningEfforts: readonly string[] | null | undefined
   /**
    * True when the model publishes selectable effort levels, i.e. when thinking
    * is a choice this route can express. A model that neither offers levels nor
@@ -2271,9 +2450,19 @@ const MESSAGES_WIRE_EFFORTS: readonly string[] = ['low', 'medium', 'high', 'xhig
  * @param transport - wire the body is being built for.
  * @returns the level to send, or undefined to omit the field entirely.
  */
-function effortOnWire(intent: string | undefined, model: string, transport: EffortTransport): string | undefined {
+function effortOnWire(
+  intent: string | undefined,
+  model: string,
+  transport: EffortTransport,
+  liveLevels?: readonly string[] | null,
+): string | undefined {
   if (intent === undefined) return undefined
-  if (!KNOWN_EFFORTS[model]?.includes(intent)) return undefined
+  // The gateway's own list wins when the capability view was read; the snapshot
+  // answers otherwise (a failed capability read, or an older disk cache). `null`
+  // is the gateway saying "no selectable levels", which the snapshot must not
+  // override.
+  const levels: readonly string[] = liveLevels === undefined ? KNOWN_EFFORTS[model] ?? [] : liveLevels ?? []
+  if (!levels.includes(intent)) return undefined
   if (transport !== 'messages') return intent
   return MESSAGES_WIRE_EFFORTS.includes(intent) ? intent : undefined
 }
@@ -2322,9 +2511,9 @@ function titleEffortIntent(
 async function buildCliBody(
   options: GenerateOptions,
   connection: CommandCodeConnectionOptions,
-  facts: Pick<GenerateCallFacts, 'maxTokens' | 'omitMaxTokens' | 'effortIntent' | 'systemText' | 'readImage'>,
+  facts: Pick<GenerateCallFacts, 'maxTokens' | 'omitMaxTokens' | 'effortIntent' | 'reasoningEfforts' | 'systemText' | 'readImage'>,
 ): Promise<Record<string, unknown>> {
-  const effort = effortOnWire(facts.effortIntent, options.model, 'cli')
+  const effort = effortOnWire(facts.effortIntent, options.model, 'cli', facts.reasoningEfforts)
   return {
     config: {
       workingDir: connection.workingDir,
@@ -2352,7 +2541,7 @@ async function buildCliBody(
     permissionMode: 'standard',
     params: {
       model: options.model,
-      messages: await messagesToCC(options.messages, facts.readImage),
+      messages: await messagesToCC(options.messages, facts.readImage, isReasoningModel(options.model, facts.reasoningEfforts)),
       tools: (options.tools ?? []).map((tool) => ({
         type: 'function',
         name: tool.name,
@@ -2375,12 +2564,12 @@ async function buildCliBody(
 /** Build the documented Provider Chat Completions request body for one call. */
 async function buildOpenAIBody(
   options: GenerateOptions,
-  facts: Pick<GenerateCallFacts, 'maxTokens' | 'omitMaxTokens' | 'effortIntent' | 'systemText' | 'readImage'>,
+  facts: Pick<GenerateCallFacts, 'maxTokens' | 'omitMaxTokens' | 'effortIntent' | 'reasoningEfforts' | 'systemText' | 'readImage'>,
 ): Promise<Record<string, unknown>> {
-  const effort = effortOnWire(facts.effortIntent, options.model, 'chat')
+  const effort = effortOnWire(facts.effortIntent, options.model, 'chat', facts.reasoningEfforts)
   const openAiMessages = [
     ...(facts.systemText ? [{ role: 'system', content: facts.systemText }] : []),
-    ...(await messagesToOpenAI(options.messages, facts.readImage)),
+    ...(await messagesToOpenAI(options.messages, facts.readImage, isReasoningModel(options.model, facts.reasoningEfforts))),
   ]
   const openAiTools = (options.tools ?? []).map((tool) => ({
     type: 'function',
@@ -2433,12 +2622,12 @@ async function buildOpenAIBody(
  */
 async function buildMessagesBody(
   options: GenerateOptions,
-  facts: Pick<GenerateCallFacts, 'maxTokens' | 'effortIntent' | 'selectableEffort' | 'systemText' | 'readImage'>,
+  facts: Pick<GenerateCallFacts, 'maxTokens' | 'effortIntent' | 'reasoningEfforts' | 'selectableEffort' | 'systemText' | 'readImage'>,
 ): Promise<Record<string, unknown>> {
   // `off` is a real level on the two `reasoning_effort` transports and is
   // absent from this endpoint's `output_config.effort`, so the same intent is
   // legal in a chat body and refused here; see {@link effortOnWire.}
-  const effort = effortOnWire(facts.effortIntent, options.model, 'messages')
+  const effort = effortOnWire(facts.effortIntent, options.model, 'messages', facts.reasoningEfforts)
   const body: Record<string, unknown> = {
     model: options.model,
     // Always sent, even under `maxOutputTokens: 0` (issue #74): this endpoint
@@ -2506,7 +2695,9 @@ function assignMaxTokens(body: Record<string, unknown>, target: CommandCodeProto
  */
 /** The generate endpoint one protocol posts to. */
 function protocolEndpoint(protocol: CommandCodeProtocol, apiBase: string): string {
-  if (protocol === 'cli') return `${apiBase}/alpha/generate`
+  // Only the CLI route moved to `/v1`; the Provider API has always lived at
+  // `/provider/v1/...` and is untouched by the 1.95.0 rename.
+  if (protocol === 'cli') return `${apiBase}${apiRoute('/generate')}`
   return protocol === 'messages'
     ? `${apiBase}/provider/v1/messages`
     : `${apiBase}/provider/v1/chat/completions`
@@ -2693,14 +2884,43 @@ interface RequestFacts<C> {
 }
 
 export class CommandCodeAdapter<C extends CommandCodeConnectionOptions = CommandCodeConnectionOptions> extends LlmAdapter {
+  /**
+   * Read both catalog views and merge them into one routing list.
+   *
+   * `/provider/v1/models` is the routing view: it is the model list this
+   * adapter's plan filter, context and output budgets are keyed by, but since
+   * command-code@1.82.4 it carries NO capability fields. `reasoningEfforts`,
+   * `inputModalities`, `minimumPlan` and `zdr` live only in
+   * `?view=client` — the view the official CLI itself consumes (its own
+   * `getSupportedEfforts()` resolves through it), so it is the authoritative
+   * source for what the picker may offer.
+   *
+   * Only the fields this adapter reads are copied across, and only for ids the
+   * routing view already lists: the client view also carries retired `hidden`
+   * rows, which must not enter the picker. A failed capability read is not a
+   * failed catalog: the routing rows still serve, and every capability falls
+   * back to its snapshot (`KNOWN_EFFORTS` etc.) exactly as before.
+   */
   private readonly gatewayFacts = new GatewayFacts(async (source) => {
-    const { status, record } = await this.fetchJson(
-      `${source.apiBase}/provider/v1/models`,
-      { accept: 'application/json', ...IDENTITY_ENCODING_HEADER, ...attributionHeaders() },
-      MODELS_TIMEOUT_MS,
-    )
+    const headers = { accept: 'application/json', ...IDENTITY_ENCODING_HEADER, ...attributionHeaders() }
+    // Both views are asked for together: awaiting the capability probe after
+    // the routing read would add a full round trip (and up to a second timeout
+    // budget) to every cold start and TTL refresh. `allSettled` keeps the
+    // failure semantics separate — a failed routing read still throws so the
+    // caller falls back to the warm/disk catalog, while a failed capability
+    // probe only leaves the snapshots in charge.
+    const [routing, probe] = await Promise.allSettled([
+      this.fetchJson(`${source.apiBase}/provider/v1/models`, headers, MODELS_TIMEOUT_MS),
+      this.fetchJson(`${source.apiBase}/provider/v1/models?view=client`, headers, MODELS_TIMEOUT_MS),
+    ])
+    if (routing.status === 'rejected') throw routing.reason
+    const { status, record } = routing.value
     if (status < 200 || status >= 300) throw new Error(`models endpoint returned ${status}`)
-    return record
+    if (record === undefined) return record
+    const capabilities = probe.status === 'fulfilled' && probe.value.status >= 200 && probe.value.status < 300
+      ? probe.value.record
+      : undefined
+    return capabilities === undefined ? record : mergeCapabilityView(record, capabilities)
   })
   private readonly fetchImpl: typeof fetch
   private readonly resolveAttachments: ResolveAttachments | undefined
@@ -2926,8 +3146,9 @@ export class CommandCodeAdapter<C extends CommandCodeConnectionOptions = Command
    *   neither the ` (CC)` marker nor a `modelNames` override. The settings-page
    *   catalog endpoint and the model-analytics reader need the ORIGINAL name for
    *   their dropdowns/reports, so the custom display name stays confined to the
-   *   model picker (issue #121). Optional so the host's `_provider`-only call
-   *   keeps its shape.
+   *   model picker (issue #121); a name shared by multiple ids gets its
+   *   disambiguating id suffix (issue #149). Optional so the host's
+   *   `_provider`-only call keeps its shape.
    */
   override async listModels(
     provider: string,
@@ -2955,6 +3176,10 @@ export class CommandCodeAdapter<C extends CommandCodeConnectionOptions = Command
       // degrades instead of throwing, so nothing can escape unhandled.
       void this.gatewayFacts.refresh(connection).catch(() => undefined)
     }
+    // Upstream publishes a few pairs of ids under ONE display name (a `:free`
+    // twin of a paid row, issue #149). Disambiguate on the whole catalog,
+    // before any filter, so hiding a twin never renames the other.
+    const names = disambiguatedModelNames(catalog)
     const toInfo = (model: (typeof catalog)[number]) => {
       const vision = KNOWN_IMAGE_MODELS.has(model.id)
       const badge = modelBadge(model.id)
@@ -2965,8 +3190,8 @@ export class CommandCodeAdapter<C extends CommandCodeConnectionOptions = Command
         //（issue #121）。设置页目录与模型分析要目录原名（catalogNames），
         // 排序已在 map 之前按目录原名完成。
         name: opts?.catalogNames === true
-          ? model.name
-          : effectiveModelName(model.name, model.id, connection),
+          ? names.get(model.id) ?? model.name
+          : effectiveModelName(names.get(model.id) ?? model.name, model.id, connection),
         // The picker renders `description` under the model name: plan tier,
         // active deal, Image marker for Vision models, and context window —
         // the CUSTOM one when a context-length override applies (issue #86).
@@ -3059,10 +3284,24 @@ export class CommandCodeAdapter<C extends CommandCodeConnectionOptions = Command
     signal?: AbortSignal,
   ): Promise<LlmResolvedModelInfo> {
     const connection = { ...this.deps.options() }
-    const entry = this.gatewayFacts.knownModel(connection, model) ??
-      (await this.gatewayFacts.refresh(connection, signal)).find((m) => m.id === model)
+    const warmCatalog = this.gatewayFacts.knownCatalog(connection)
+    const warmEntry = warmCatalog.find((m) => m.id === model)
+    const catalog = warmEntry !== undefined
+      ? warmCatalog
+      : await this.gatewayFacts.refresh(connection, signal)
+    const entry = warmEntry ?? catalog.find((m) => m.id === model)
+    const catalogName = entry === undefined
+      ? undefined
+      : (disambiguatedModelNames(catalog).get(entry.id) ?? entry.name)
 
-    const efforts = KNOWN_EFFORTS[model]
+    // The gateway's own list (from the capability view) wins over the snapshot:
+    // it is what the official CLI resolves `getSupportedEfforts()` through, so
+    // a model the snapshot has not caught up with still gets its picker. `null`
+    // means the gateway serves no selectable levels, and the snapshot must not
+    // re-add some. Undefined (capability read failed, or an older disk cache)
+    // falls back to the snapshot exactly as before.
+    const liveEfforts = entry?.reasoningEfforts
+    const efforts = liveEfforts === undefined ? KNOWN_EFFORTS[model] : liveEfforts ?? []
     const vision = KNOWN_IMAGE_MODELS.has(model)
     // 自定义上下文长度（issue #86）：目录条目存在时，宣告给宿主的窗口按
     // 「按模型覆盖 → 全局值 → 目录公布值」解析；未知模型没有条目，保持
@@ -3073,7 +3312,7 @@ export class CommandCodeAdapter<C extends CommandCodeConnectionOptions = Command
     return {
       provider,
       id: model,
-      name: effectiveModelName(entry?.name, model, connection),
+      name: effectiveModelName(catalogName, model, connection),
       description: capabilityDescription(model, contextWindow),
       inputModalities: vision ? (['text', 'image'] as const) : (['text'] as const),
       // Both Command Code transports send the complete active tool declaration
@@ -3098,8 +3337,10 @@ export class CommandCodeAdapter<C extends CommandCodeConnectionOptions = Command
           }
         : {}),
       // Omit `reasoning` entirely for models without known effort support:
-      // the harness then treats the model as having no selectable efforts.
-      ...(efforts
+      // the harness then treats the model as having no selectable efforts. An
+      // empty list (the gateway serving none) is omitted too, never advertised:
+      // the host refuses `efforts: []` as invalid metadata.
+      ...(efforts !== undefined && efforts.length > 0
         ? {
             reasoning: {
               efforts: efforts.map((effort) => ({
@@ -3344,7 +3585,7 @@ export class CommandCodeAdapter<C extends CommandCodeConnectionOptions = Command
   ): Promise<boolean> {
     if (signal?.aborted) return false
     try {
-      const answer = await this.accountJsonGet(apiBase, apiKey, '/alpha/whoami', Math.min(timeoutMs, 5_000), false)
+      const answer = await this.accountJsonGet(apiBase, apiKey, apiRoute('/whoami'), Math.min(timeoutMs, 5_000), false)
       return answer.status >= 200 && answer.status < 300 && answer.record !== undefined
     } catch {
       return false
@@ -3369,14 +3610,14 @@ export class CommandCodeAdapter<C extends CommandCodeConnectionOptions = Command
       // Billing probe fails open silently: any non-record is "unknown".
       const getJson = async (path: string): Promise<Record<string, unknown> | undefined> =>
         (await this.accountJsonGet(apiBase, key, path, MODELS_TIMEOUT_MS)).record
-      const whoami = await getJson('/alpha/whoami')
+      const whoami = await getJson(apiRoute('/whoami'))
       const orgData = whoami && isRecord(whoami.org) ? whoami.org : undefined
       const orgId = orgData === undefined ? undefined : stringValue(orgData.id)
       const [subscription, credits] = await Promise.all([
         getJson(orgId === undefined
-          ? '/alpha/billing/subscriptions'
-          : `/alpha/billing/subscriptions?orgId=${encodeURIComponent(orgId)}`),
-        getJson('/alpha/billing/credits'),
+          ? apiRoute('/billing/subscriptions')
+          : `${apiRoute('/billing/subscriptions')}?orgId=${encodeURIComponent(orgId)}`),
+        getJson(apiRoute('/billing/credits')),
       ])
       const subData = subscription && isRecord(subscription.data) ? subscription.data : undefined
       const creditsData = credits && isRecord(credits.credits) ? credits.credits : undefined
@@ -3509,7 +3750,11 @@ export class CommandCodeAdapter<C extends CommandCodeConnectionOptions = Command
    * 60 s), not the catalog's 10 s probe budget, because on a slow link a 10 s
    * cap made every account query time out while chat kept working.
    */
-  async getUsage(apiKey?: string, capturedConnection?: C): Promise<CommandCodeUsageReport> {
+  async getUsage(
+    apiKey?: string,
+    capturedConnection?: C,
+    usageOptions?: { todaySince?: string | undefined },
+  ): Promise<CommandCodeUsageReport> {
     const connection = capturedConnection ?? { ...this.deps.options() }
     const base = connection.apiBase
     let key: string
@@ -3568,7 +3813,7 @@ export class CommandCodeAdapter<C extends CommandCodeConnectionOptions = Command
 
     // 与官方命令行一致：先固定组织，再并行读取余额和订阅；汇总必须等账期起点。
     // 不使用本地自然月作为替代，订阅失败时仍让汇总独立降级。
-    const whoami = await getJson('/alpha/whoami')
+    const whoami = await getJson(apiRoute('/whoami'))
     const { account, orgId } = parseAccountIdentity(whoami)
     if (account !== undefined) report.account = account
     const scopedPath = (path: string, since?: string): string => {
@@ -3579,8 +3824,8 @@ export class CommandCodeAdapter<C extends CommandCodeConnectionOptions = Command
       return query ? `${path}?${query}` : path
     }
     const [credits, subscription] = await Promise.all([
-      getJson(scopedPath('/alpha/billing/credits')),
-      getJson(scopedPath('/alpha/billing/subscriptions')),
+      getJson(scopedPath(apiRoute('/billing/credits'))),
+      getJson(scopedPath(apiRoute('/billing/subscriptions'))),
     ])
     const subData = subscription !== undefined && isRecord(subscription.data) ? subscription.data : undefined
     const rawStart = subData?.currentPeriodStart
@@ -3588,13 +3833,26 @@ export class CommandCodeAdapter<C extends CommandCodeConnectionOptions = Command
     const validStart = periodStart > 0 && Number.isFinite(new Date(periodStart).getTime())
     // 保留上游时间的字符串/毫秒表示，仅编码查询值，不重算日期或时区。
     const since = validStart ? String(rawStart) : undefined
+    // 官方 /v1/usage/summary?since= 只接受 Z 结尾的 UTC ISO 8601 字符串，
+    // 优先使用调用方（浏览器本地时区）传入的今日零点，缺失或非法时退回宿主本地零点。
+    const todaySince = isUtcIsoDatetime(usageOptions?.todaySince) ? usageOptions.todaySince : localDayStartIso()
+    const todayStartMs = Date.parse(todaySince)
     // Not shared: these are the numbers on the card, and the timestamp beside
     // them must describe when they were actually read.
-    const usage = await getJson(scopedPath('/alpha/usage/summary', since), false)
+    const [usage, todayRaw] = await Promise.all([
+      getJson(scopedPath(apiRoute('/usage/summary'), since), false),
+      getJson(scopedPath(apiRoute('/usage/summary'), todaySince), false),
+    ])
 
     // usage/summary -> totals.
     const totals = parseUsageTotals(usage)
     if (totals !== undefined) report.usage = totals
+    // 只有服务端回显的 periodStart 与请求的今日零点一致时，才确认这是今日统计，
+    // 避免忽略 since 参数的旧端或代理把整月汇总误报为今日消费。
+    const todayTotals = parseUsageTotals(todayRaw)
+    if (todayTotals !== undefined && todayTotals.periodStart === todayStartMs) {
+      report.todayUsage = todayTotals
+    }
 
     // billing/credits -> credit + window limits.
     const limits = parseCreditLimits(credits)
@@ -3669,7 +3927,7 @@ export class CommandCodeAdapter<C extends CommandCodeConnectionOptions = Command
   async probeWindowLimits(apiKey: string, connection: C = { ...this.deps.options() }): Promise<{ exceeded: boolean; resetAt: number } | undefined> {
     try {
       const { record: parsed } = await this.fetchJson(
-        `${connection.apiBase}/alpha/billing/credits`,
+        `${connection.apiBase}${apiRoute('/billing/credits')}`,
         await this.accountHeaders(apiKey),
       )
       if (parsed === undefined) return undefined
@@ -3822,7 +4080,8 @@ export class CommandCodeAdapter<C extends CommandCodeConnectionOptions = Command
     let maxTokens = Math.min(budget.max, learnedOutputLimit(connection.apiBase, options.model))
     const builtMaxTokens = maxTokens
 
-    const supported = KNOWN_EFFORTS[options.model]
+    const liveEfforts = modelEntry?.reasoningEfforts
+    const supported = liveEfforts === undefined ? KNOWN_EFFORTS[options.model] : liveEfforts ?? []
     // The intention for this call. Which level may actually travel is decided
     // per body by {@link effortOnWire}, which pairs the snapshot with the wire
     // the body is being built for. Keeping the steps apart is what lets `off`
@@ -3865,6 +4124,7 @@ export class CommandCodeAdapter<C extends CommandCodeConnectionOptions = Command
         maxTokens,
         omitMaxTokens,
         effortIntent,
+        reasoningEfforts: liveEfforts,
         // Reuse the lookup `stream()` already did: a model with no effort
         // levels offers nothing for the thinking switch to control.
         selectableEffort: supported !== undefined && supported.length > 0,
@@ -4025,6 +4285,11 @@ export class CommandCodeAdapter<C extends CommandCodeConnectionOptions = Command
           connected = attempt
           break
         }
+        // Route migration (command-code@1.95.0): a 404 on the CLI route means
+        // this base URL predates `/v1`. Flip the process to the legacy prefix
+        // and re-send the same body once; the second 404 is a real error, since
+        // `fallBackToLegacyApiRoutes()` then answers false.
+        if (protocol === 'cli' && attempt.status === 404 && fallBackToLegacyApiRoutes()) continue
         const providerError = parseProviderError(attempt.errText)
         // The Provider API is the preferred surface for non-Go accounts. If the
         // gateway says the key is on the Go plan (the only plan without API

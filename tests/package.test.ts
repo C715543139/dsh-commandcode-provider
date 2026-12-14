@@ -33,7 +33,7 @@ const BARE_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
  * 为什么上界必须是 `<X.Y.(Z+1)-0`：按 semver 优先级 `0.2.2-rc.1 < 0.2.2`，所以写成
  * `<0.2.2` 会把下一条线的 RC 放进来；`~0.2.1-rc.2` 更糟（等价于 `>=0.2.1-rc.2 <0.3.0`，
  * 连 0.2.2 与 0.2.3 整段都放行）。`-0` 是唯一能精确排除「下一条线的任何预发布」的写法
- * （node semver 实测，见 docs/agent-reference/engine-compatibility.md）。
+ * （node semver 实测）。
  */
 const CHANNEL_BRANCH = /^>=(\d+)\.(\d+)\.(\d+)-([0-9A-Za-z.-]+) <(\d+)\.(\d+)\.(\d+)-0$/
 
@@ -138,11 +138,11 @@ test('per-release DSH compatibility lists only verified releases', () => {
 })
 
 test('DSH compatibility records every verified release of the admitted channel range', () => {
-  // 两份引擎矩阵使用这些已验证版本。2026-11-22 淘汰了 0.2.1 和 0.2.2 的 alpha。
+  // 两份引擎矩阵使用这些已验证版本。2026-12-11 用 0.3.0-alpha.1 换掉了 0.2.3 的 alpha 线：0.2.3 仍属 alpha，0.2.2-rc.5 才是 latest。
   const declared = Object.keys(pkg.dsh?.compatibility?.dshReleases ?? {})
   assert.deepEqual(
     [...declared].sort(),
-    ['0.2.2-rc.1', '0.2.2-rc.2', '0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5', '0.2.3-alpha.2', '0.2.3-alpha.3'],
+    ['0.2.2-rc.1', '0.2.2-rc.2', '0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5', '0.3.0-alpha.1'],
   )
 })
 
@@ -192,13 +192,14 @@ test('the client manifest contains only live client graph edges', () => {
 })
 
 test('only the client-seeded UI peers are optional, and each stays a development package', () => {
-  // The Web frontend hands every client bundle a `staticModules` seed table, and
-  // lib/client.js requires exactly three of it: react, react/jsx-runtime (both
-  // from the `react` package) and @deepseek-ai/dsh-client-ui-primitives. No
-  // installed copy is needed at runtime, while a Desktop release — which
-  // validates the whole peer closure of every active plugin and ships host
-  // packages only — refuses to start unless those three are optional
-  // (`desktop profile: … requires missing …`).
+  // The Web frontend hands every client bundle a module table — shell seeds plus
+  // the modules a mounted Client row provides; since dsh `0.2.3-alpha.4`, React
+  // comes from the `@deepseek-ai/dsh-client-ui-react` row instead of the shell —
+  // and lib/client.js requires exactly three entries: react, react/jsx-runtime
+  // and @deepseek-ai/dsh-client-ui-primitives. No installed copy is needed at
+  // runtime, while a Desktop release — which validates the whole peer closure of
+  // every active plugin and ships host packages only — refuses to start unless
+  // those three are optional (`desktop profile: … requires missing …`).
   //
   // The set is load-bearing in BOTH directions:
   //   - an optional peer is NEVER installed (npm and pnpm auto-install only
@@ -277,4 +278,31 @@ test('every declared detail document exists and ships in the tarball', () => {
   assert.notEqual(declared[0], declared[1], 'the Chinese locale must declare its own document')
   // 内部工程笔记不进发布包：`docs` 目录本身不能被整体列出。
   assert.equal(pkg.files?.includes('docs'), false, 'docs/ holds internal notes; list detail files individually')
+})
+
+test('Cordis and Schemastery peers match devDependencies and avoid caret or tilde-prerelease ranges', () => {
+  const peers = pkg.peerDependencies ?? {}
+  const dev = pkg.devDependencies ?? {}
+  const VALID_BRANCH = /^(?:~\d+\.\d+\.\d+|\d+\.\d+\.\d+-[0-9A-Za-z.-]+)$/
+  for (const name of ['@deepseek-ai/cordis', '@deepseek-ai/schemastery']) {
+    const range = peers[name]
+    assert.ok(typeof range === 'string' && range.length > 0, `${name} peer range must be declared`)
+    assert.equal(dev[name], range, `${name} devDependency must match peerDependency`)
+    assert.doesNotMatch(range, /\^/, `${name} must never use a caret range`)
+    assert.doesNotMatch(range, /~\d+\.\d+\.\d+-/, `${name} must never use a tilde on a prerelease`)
+    for (const branch of range.split(' || ')) {
+      assert.match(branch, VALID_BRANCH, `${name} branch ${JSON.stringify(branch)} must be "~X.Y.Z" or an exact prerelease`)
+    }
+  }
+})
+
+test('published DETAIL documents stay in sync with engines.dsh', () => {
+  const branches = (pkg.engines?.dsh ?? '').split(' || ').filter(Boolean)
+  assert.ok(branches.length > 0)
+  for (const docPath of ['../docs/DETAIL.md', '../docs/DETAIL.zh.md']) {
+    const text = readFileSync(new URL(docPath, import.meta.url), 'utf8')
+    for (const branch of branches) {
+      assert.ok(text.includes(branch), `${docPath} must mention declared engines.dsh branch ${JSON.stringify(branch)}`)
+    }
+  }
 })

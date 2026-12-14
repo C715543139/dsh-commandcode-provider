@@ -238,6 +238,7 @@ function applyClientSurfaces(
   // and the surfaces render their error branches.
   let usageNamespace: ((typeof ctx.remote)['commandcode'] & LoginRemote) | undefined
   let usageMountError: string | undefined
+  let reportRejectsTodaySince = false
   // `pricesController` and `refreshUsage` are declared here and assigned below,
   // because the mount effect's inject callback calls them while cordis runs it
   // synchronously — before their own `const` would be initialized. A read in
@@ -268,6 +269,7 @@ function applyClientSurfaces(
       unmount = dispose
       ctx.inject(['remote.commandcode'], (namespaceCtx) => {
         usageNamespace = namespaceCtx.remote.commandcode
+        reportRejectsTodaySince = false
         // The catalog Remote is live now; (re)fetch it for the model editors,
         // and the price table the composer's cost readout needs — `ensure()` is
         // idempotent, so asking earlier could only fail (the namespace did not
@@ -299,12 +301,27 @@ function applyClientSurfaces(
     }
   }, 'dsh-commandcode-provider: usage remote')
   const usageRemote: UsageRemote = {
-    report: async () => {
+    report: async (todaySince?: string) => {
       const namespace = usageNamespace
       if (namespace === undefined) {
         return { ok: false, error: { message: usageMountError ?? 'commandcode/report remote is not mounted' } }
       }
-      return namespace.report()
+      if (reportRejectsTodaySince || todaySince === undefined) {
+        return namespace.report(undefined)
+      }
+      const result = await namespace.report(todaySince)
+      // An un-restarted older Host still registers `commandcode/report` with
+      // `parameters: []`, which rejects an unexpected `todaySince` wire key.
+      // Passing `undefined` omits the key on the wire so the older Host still
+      // returns the billing-period report cleanly.
+      if (!result.ok && /todaySince|unexpected|argument|parameter/i.test(result.error.message)) {
+        const retry = await namespace.report(undefined)
+        if (retry.ok) {
+          reportRejectsTodaySince = true
+          return retry
+        }
+      }
+      return result
     },
     models: async () => {
       const namespace = usageNamespace
@@ -490,6 +507,9 @@ function applyClientSurfaces(
     discard: () => controller.discard(),
     refreshCredentials: () => void controller.refreshCredentials(),
     refreshUsage: () => void usageController.refresh(),
+    // Opening the panel re-reads the document: the controller outlives the page,
+    // so an update that landed while it was closed is otherwise never seen.
+    refreshSettings: () => scope.refresh(),
     // First paint only: nobody asked, so it may coalesce with a read another
     // surface just made. The button above never coalesces.
     refreshUsageAuto: () => void usageController.refresh({ auto: true }),
@@ -501,7 +521,12 @@ function applyClientSurfaces(
     renameAccount: (ref: string, label: string) => controller.renameAccount(ref, label),
     removeAccount: (ref: string) => controller.removeAccount(ref).then((ok) => {
       // 配置可能已移除、凭据清理仍失败；用量页也应立即跟随新的账户列表。
-      if (ok || !controller.state().accounts.some((account) => account.ref === ref)) void usageController.refresh()
+      const gone = !controller.state().accounts.some((account) => account.ref === ref)
+      if (!ok && !gone) return false
+      // 迁移中的用量报告是在删除之前发出的，仍然带着这个账户；删除已获确认，
+      // 就先把这一行从报告里去掉，再用一次新的读取校正其余字段。
+      usageController.forgetAccount(ref)
+      void usageController.refresh()
       return ok
     }),
     retryCredentialCleanup: (ref: string) => controller.retryCredentialCleanup(ref).then(refreshUsageOn),
@@ -602,6 +627,30 @@ function applyClientSurfaces(
   //     declaration exists. The renderer contains a *render* crash by abdicating
   //     the entry with no visible error, so a failure that leaves nothing on
   //     screen must at least be loud in the console.
+  /** Open the Settings dialog directly on the Command Code section when the shell exposes `sidebar.settings`. */
+  const openCommandCodeSettings = (): boolean => {
+    try {
+      const slots = ctx.slots as unknown as {
+        entries?: (key: string) => ReadonlyArray<{ store?: unknown }>
+      }
+      const entries = slots.entries?.('sidebar.settings') ?? []
+      for (const entry of entries) {
+        const rawStore = entry?.store
+        const handle = typeof rawStore === 'function' ? (rawStore as () => unknown)() : rawStore
+        const create = (handle as { create?: () => unknown } | undefined)?.create
+        if (typeof create !== 'function') continue
+        const instance = create() as { actions?: { openSection?: (id: string) => void } } | undefined
+        if (typeof instance?.actions?.openSection === 'function') {
+          instance.actions.openSection('commandcode')
+          return true
+        }
+      }
+    } catch {
+      return false
+    }
+    return false
+  }
+
   const panelFace = (): PanelInjected => ({
     hooks: {
       commandCodeUsage: usageStore,
@@ -625,6 +674,7 @@ function applyClientSurfaces(
     // by the time this runs the method exists; the guard stays as the last line
     // of defence against a layout that renames it.
     open: () => {
+      if (openCommandCodeSettings()) return
       panelMode.set('quota')
       const layout = ctx.get('layout') as LayoutSelectionSeam | undefined
       layout?.selectPanel(PANEL_ID)

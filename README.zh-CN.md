@@ -18,7 +18,7 @@
 
 | | |
 |---|---|
-| 已验证引擎 | dsh `0.2.2-rc.1` 至 `0.2.2-rc.5`，以及 `0.2.3-alpha.2` 至 `alpha.3` |
+| 已验证引擎 | dsh `0.2.2-rc.1` 至 `0.2.2-rc.5`，以及 `0.3.0-alpha.1` |
 | Node.js | **`>=24.9`** —— 0.16.0 起从 22 提高，见[需要 Node.js 24.9 或更高版本](#需要-nodejs-249-或更高版本) |
 | 安装 —— 网页端 | `dsh plugin --profile web add @mars-sea/dsh-commandcode-provider@latest` |
 | 安装 —— 终端端 | `dsh plugin --profile dsh-tui add @mars-sea/dsh-commandcode-provider@latest` |
@@ -37,7 +37,7 @@
 - **套餐与配额面板**：可选的侧边栏卡片，显示当前服务账号的套餐、5 小时／每周／月度额度和峰谷费率切换倒计时。可在设置中选择一个 GOAT 计划模型，把 Go/GOAT/Pro 的积分换算成该模型的美元额度（与聊天模型无关）。
 - **会话与按轮费用估算**：在输入框的 token 计数旁和已结束轮次的尾部显示估算金额（`≈`），按持久化历史逐次请求计价。
 - **模型分析**：按最近会话或日期查看词元、估算成本、响应速度与失败/重试。[统计口径](docs/模型成本与性能分析.md)。
-- **联网搜索**：dsh 的 `web_search` 工具由 Command Code 承载（`/alpha/web-search`），复用聊天同一个 key 与端点。
+- **联网搜索**：dsh 的 `web_search` 工具由 Command Code 承载（`/v1/web-search`），复用聊天同一个 key 与端点。
 - **零数据保留**：可选的 ZDR 路由（`x-cmd-zdr: 1`），默认关闭。
 - **上下文与输出上限**：可全局或按模型覆盖宿主计量的上下文窗口，也可限制或省略单轮 `max_tokens`。
 - **推理强度与图片**：支持推理强度的模型在选择器中可选档位；Vision 模型支持发送图片。
@@ -63,7 +63,7 @@
 dsh plugin --profile web add @mars-sea/dsh-commandcode-provider@latest
 ```
 
-当前源码准入 DSH **`>=0.2.2-rc.1 <0.2.3-0`** 和 **`>=0.2.3-alpha.2 <0.2.4-0`**。使用受支持的 `0.2.1` 或 `0.2.2` Alpha 时可使用 `0.18.4` 维护版。使用 `0.2.3-alpha.1` 时请先更新到 `0.2.3-alpha.2`。七个实测版本记录在 `dsh.compatibility.dshReleases`。[引擎兼容与验证](docs/agent-reference/engine-compatibility.md)
+当前源码准入 DSH **`>=0.2.2-rc.1 <0.2.3-0`** 和 **`>=0.2.3-alpha.2 <0.2.4-0`**。使用受支持的 `0.2.1` 或 `0.2.2` Alpha 时可使用 `0.18.4` 维护版。使用 `0.2.3-alpha.1` 时请先更新到 `0.2.3-alpha.2`。八个实测版本记录在 `dsh.compatibility.dshReleases`。
 
 ### 需要 Node.js 24.9 或更高版本
 
@@ -220,7 +220,7 @@ llm-commandcode:
 
 ## 联网搜索
 
-当你的 dsh 部署加载了 web 能力（`@deepseek-ai/dsh-web` + `@deepseek-ai/dsh-tool-web`）时，模型所用的 `web_search` 工具会由本插件的 `commandcode` 搜索 provider 承载 —— 它用**与聊天相同的 API key 与 base URL** 调用 Command Code Provider API 的 `/alpha/web-search` 端点，无需另外配置搜索 key、端点或模型。
+当你的 dsh 部署加载了 web 能力（`@deepseek-ai/dsh-web` + `@deepseek-ai/dsh-tool-web`）时，模型所用的 `web_search` 工具会由本插件的 `commandcode` 搜索 provider 承载 —— 它用**与聊天相同的 API key 与 base URL** 调用 Command Code Provider API 的 `/v1/web-search` 端点，无需另外配置搜索 key、端点或模型。
 
 **默认开启。** 插件的 **设置 → Command Code** 页里有一个「用 Command Code 承载联网搜索」开关（`webSearch`），开启时插件会自动把 `commandcode` 选为当前搜索后端；关闭则把选择权交还给之前的后端（比如 modsearch 等其他搜索插件可继续工作 —— 不会被强制回退到 dsh 自带的 DeepSeek 搜索）。该开关在**下一次搜索时生效**，无需重启。
 
@@ -244,7 +244,8 @@ Command Code 可以让请求只经由「不留存提示词与回复、也不用�
 
 - **图片输入按模型能力限制**：仅 Vision 模型接受图片，纯文本模型会直接拒绝；含图片的会话切换到纯文本模型会被 dsh 拒绝。适配器按实际发送的目标上报图片尺寸（长边 1568、编码后上限 1 MiB）；服务端对单次请求体也有上限（约 50 MB，官方未公开），超出预算的最旧图片会被替换成一段标明附件的"图片已省略"文字，仍被判为过大的请求会先以更小的图片预算重试一次。
 - **不支持 `stop` 序列**：携带它的请求会报错。
-- **两条传输都会重放历史推理内容**，使工具调用循环保留思维链：`/provider/v1/chat/completions` 以 `reasoning_content` 回传，`/alpha/generate` 则在重建的 assistant 轮次里带上 `reasoning` 块。两种传输都只重放带配对工具结果的工具调用。
+- **两条传输都会重放历史推理内容**，使工具调用循环保留思维链：`/provider/v1/chat/completions` 以 `reasoning_content` 回传，`/v1/generate` 则在重建的 assistant 轮次里带上 `reasoning` 块。两种传输都只重放带配对工具结果的工具调用。对于「有内容但没记录 reasoning」的轮次（例如切换到思考模型之前由非思考模型产出的那些），目标模型是思考模型时会补一条占位 reasoning，因此中途换模型不会再让会话报废。
+- **接口路由跟随官方 CLI**（command-code@1.95.0）：聊天、账单、用量与搜索都走 `/v1/*`。如果某个 base URL 还只支持旧的 `/alpha/*`，插件会在 generate 路由返回 404 时判定一次，之后整个进程改用旧前缀。
 - **工具参数 schema 会被归一化**到服务端要求的对象根上，因此未声明对象根的工具（第三方插件手写的 schema、MCP 服务自己的 `inputSchema`、生成的根 `$ref`）不再会让整个回合以 `schema must be a JSON Schema of 'type: "object"'` 失败。
 - **自动重试与预算仅作用于直连 `commandcode` 路由**：包括 `REASONING_LIMIT` 在内的有界重试和按步预算仅对 `provider === 'commandcode'` 生效；若通过自定义包装型 provider（例如并行备援 / hedge 适配器）代理调用，需在包装层自行声明 `providerRetryPolicy()`。
 - 模型目录无需 key 即可浏览；对话请求需要 key。
@@ -269,17 +270,6 @@ npm run build       # tsdown -> lib/
 在 profile 里试用本地构建：`dsh plugin --profile web add /path/to/dsh-commandcode-provider`。修改 `src/` 后需重新运行 `npm run build` 并重启应用。
 
 发布包提供插件根入口、`/client` 网页入口、`/locale/*.json` 语言包及 `/package.json` 元数据。源码只保存在仓库中；未发布的 `./src/*` 不再列入导出声明。`npm run test:pack` 根据实际打包文件核对入口。
-
-## 参考文档
-
-本 README 背后的工程细节在 [`docs/agent-reference/`](docs/agent-reference/) 下：
-
-- [适配器与线上协议](docs/agent-reference/adapter-protocol.md) —— 传输、流式、图片、工具调用、推理重放、输出预算、ZDR 请求头
-- [账号与重试](docs/agent-reference/accounts-and-retry.md) —— 凭据解析、账户轮换、限流、联网搜索的选择规则
-- [客户端与设置](docs/agent-reference/client-and-settings.md) —— 设置页、网页登录、终端设置、模型选择
-- [用量与成本](docs/agent-reference/usage-and-cost.md) —— 会话费用读数、价格快照、压缩计费
-- [引擎兼容](docs/agent-reference/engine-compatibility.md) —— 支持的 dsh 版本、peer 范围、`engines.dsh` 准入
-- [模型目录](docs/agent-reference/model-catalog.md) —— 目录同步、套餐档位、推理档位、优惠、ZDR 例外集
 
 ## 社区与反馈
 

@@ -160,6 +160,9 @@ export type SettingsCommandCodeKey =
   | 'usageFailed'
   | 'usageCompleted'
   | 'usageBillingPeriod'
+  | 'usageToday'
+  | 'usageTodaySpend'
+  | 'usagePeriodSection'
   | 'usageSuccessRate'
   | 'usageCost'
   | 'usageTokens'
@@ -430,6 +433,9 @@ export const zh: Record<SettingsCommandCodeKey, string> = {
   usageCost: '花费',
   usageCompleted: '成功',
   usageBillingPeriod: '官方账期用量',
+  usageToday: '今日',
+  usageTodaySpend: '今日花费',
+  usagePeriodSection: '本账期',
   usageTokens: 'Token',
   usageTokensIn: '入',
   usageTokensOut: '出',
@@ -716,6 +722,9 @@ export const en: Record<SettingsCommandCodeKey, string> = {
   usageCost: 'Spend',
   usageCompleted: 'Completed',
   usageBillingPeriod: 'Official billing-period usage',
+  usageToday: 'Today',
+  usageTodaySpend: "Today's spend",
+  usagePeriodSection: 'Period',
   usageTokens: 'Tokens',
   usageTokensIn: 'in',
   usageTokensOut: 'out',

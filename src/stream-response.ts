@@ -8,6 +8,7 @@ import { isRecord, numberValue, stringValue, recordOrEmpty } from './wire-guards
 import { boundTraceText, STREAM_TRACE_ENV, type StreamTrace } from './stream-trace.ts'
 import type { RequestTiming } from './request-timing.ts'
 import { createReasoningStallDetector } from './reasoning-stall.ts'
+import { isEmptyReasoning, reasoningTextWithoutPlaceholder } from './reasoning-text.ts'
 
 /** 仅供本次消费生命周期使用，不作为服务商错误或用户取消向外传播。 */
 class ConsumerStreamClosed extends Error {}
@@ -150,6 +151,12 @@ async function* readResponse(response: Response, context: StreamResponseContext)
   let usageEmitted = false
   let sawToolCall = false
   let assistantText = ''
+  // Reasoning is accumulated separately from the answer text: the two leak
+  // modes in issue #145 differ only in WHERE the raw DSML lands, and the
+  // end-of-stream check could only see the answer. Kept whole rather than
+  // windowed like the stall detector, because the leak is recognizable from
+  // any single `<|DSML|invoke>` tag and a retry costs one turn either way.
+  let reasoningText = ''
   let endRecorded = false
   let protocolStopped = false
   /** 读循环收束（读到 EOF 或读取卡住）共用的诊断事实，两处记录字段保持一致。 */
@@ -181,6 +188,31 @@ async function* readResponse(response: Response, context: StreamResponseContext)
       signal?.throwIfAborted()
       if (chunk.type === 'tool-call-delta' || (chunk.type === 'block-end' && chunk.block.type === 'tool-call')) sawToolCall = true
       else if (chunk.type === 'text-delta') assistantText += chunk.text
+      // Raw DSML in the reasoning stream is rejected here rather than only at
+      // the end of the turn (issue #145). Two reasons the end-of-stream check
+      // cannot cover it: the model finishes its fake tool loop INSIDE the
+      // thinking block and then emits clean Markdown, so the answer text never
+      // contains the markup (`assistantText` stays clean while `reasoning`
+      // holds hundreds of fake calls); and one observed turn burned 258 KB of
+      // reasoning across 866 fabricated invocations, so waiting until finish
+      // means paying for all of it before the retry.
+      //
+      // Deliberately NOT gated on `!sawToolCall`: a partial leak (some real
+      // calls parsed, more fabricated ones left in the prose) still means the
+      // model believes it executed commands that never ran, which is exactly
+      // the hallucination this check exists to stop.
+      if (chunk.type === 'reasoning-delta') {
+        reasoningText += chunk.text
+        if (containsLeakedDsmlToolCall(reasoningText)) {
+          trace.record('dsml-in-reasoning', {
+            reasoningChars: reasoningText.length,
+            chunks: chunkCount,
+            bytes: totalBytes,
+            totalMs: Date.now() - streamStartedAt,
+          })
+          throw dsmlToolLeakError('reasoning')
+        }
+      }
       if (chunk.type === 'reasoning-delta' && !asm.sawContent) {
         const stall = reasoningStall.push(chunk.text)
         if (stall !== undefined) {
@@ -301,10 +333,25 @@ async function* readResponse(response: Response, context: StreamResponseContext)
     }
     signal?.throwIfAborted()
     if (finish !== undefined) {
-      const leakedDsml = asm.sawContent && hasTools && !sawToolCall && containsLeakedDsmlToolCall(assistantText)
+      // Two leak shapes, and they are not symmetric (issue #145):
+      //
+      // - Text: the model meant to call a tool but the markup came through
+      //   as prose, so a turn that DID parse a structured call alongside a
+      //   leftover leak is still suspect — hence the `!sawToolCall` gate, kept
+      //   from #139/#142 only for this stream.
+      // - Reasoning: the model narrated a whole tool loop inside its thinking
+      //   and then wrote a clean answer, so `sawToolCall` says nothing about
+      //   whether the commands in the reasoning actually ran, and the answer
+      //   text is clean by construction. No gate applies.
+      //
+      // The reasoning branch is mostly a backstop: a leaked invocation there
+      // usually trips the streaming check above long before finish.
+      const leakedInText = hasTools && !sawToolCall && containsLeakedDsmlToolCall(assistantText)
+      const leakedInReasoning = hasTools && containsLeakedDsmlToolCall(reasoningText)
+      const leakedDsml = asm.sawContent && (leakedInText || leakedInReasoning)
       const failure = asm.sawContent
         ? leakedDsml
-          ? dsmlToolLeakError()
+          ? dsmlToolLeakError(leakedInText ? 'text' : 'reasoning')
           : undefined
         : emptyCompletionError(asm.finishReason, maxTokens, usage)
       trace.record('end', {
@@ -540,6 +587,13 @@ function parseStreamEventLine(line: string): unknown | undefined {
 interface MessagesReplayBlock {
   type: 'text' | 'reasoning' | 'tool-call'
   signature?: string
+  /**
+   * True when the block was an Anthropic `redacted_thinking` passthrough. The
+   * `signature` then holds the gateway's opaque `data` payload, and the next
+   * request must send it back as `redacted_thinking` rather than as a
+   * `thinking` block — the encrypted payload is not signed thinking text.
+   */
+  redacted?: true
 }
 
 /**
@@ -584,8 +638,41 @@ interface MessagesBlockState {
   json: string
   id: string
   name: string
+  /** True for a `redacted_thinking` block: opaque payload, replayed verbatim. */
+  redacted: boolean
   /** The harness chunk index this block was opened under, or -1 before open. */
   chunkIndex: number
+}
+
+/**
+ * The placeholder text a redacted thinking block shows in the Think row.
+ *
+ * Anthropic redacts thinking content under its safety rules and returns an
+ * opaque encrypted payload instead of text. There is nothing to display, and
+ * an empty block would render the same empty Think row this module exists to
+ * prevent, so the block carries the marker `@earendil-works/pi-ai` uses for
+ * the same case.
+ */
+const REDACTED_REASONING_TEXT = '[Reasoning redacted]'
+
+/**
+ * Record the signature a replayed reasoning block may carry, or drop it.
+ *
+ * A signature covers the exact bytes the gateway signed, and the emitted
+ * reasoning text has the gateway's `" "` placeholder prefix stripped. A block
+ * whose text was stripped therefore cannot keep the original signature:
+ * Anthropic verifies the pair and rejects the mismatch (HTTP 400). Replaying
+ * it unsigned is the honest spelling, and the replay side then omits the block
+ * instead of sending one the gateway would discard.
+ *
+ * A redacted block is exempt: its signature slot holds the opaque payload the
+ * gateway re-sends verbatim, and its text is a fixed display marker rather
+ * than signed content.
+ */
+function recordReplaySignature(entry: MessagesReplayBlock, state: MessagesBlockState): void {
+  const signedTextIntact = state.redacted || reasoningTextWithoutPlaceholder(state.text) === state.text
+  if (state.signature !== '' && signedTextIntact) entry.signature = state.signature
+  else delete entry.signature
 }
 
 /** Fresh block-assembly state for one stream. */
@@ -618,7 +705,12 @@ function* closeText(asm: BlockAssembler): Generator<StreamChunk> {
 }
 
 function* closeReasoning(asm: BlockAssembler): Generator<StreamChunk> {
-  if (asm.reasoningIndex < 0) return
+  if (asm.reasoningIndex < 0) {
+    // A discarded placeholder must not prefix the next reasoning block: the
+    // gateway can open a new one without an explicit end for the placeholder.
+    asm.reasoningContent = ''
+    return
+  }
   yield {
     type: 'block-end',
     index: asm.reasoningIndex,
@@ -626,6 +718,34 @@ function* closeReasoning(asm: BlockAssembler): Generator<StreamChunk> {
   }
   asm.reasoningIndex = -1
   asm.reasoningContent = ''
+}
+
+/**
+ * Append one reasoning delta and emit the chunks it produces.
+ *
+ * The block opens LAZILY. The gateway reports "no thinking to show" as a
+ * placeholder whose text is `" "` (issue #145), and opening on the first delta
+ * turned that into a collapsed Think row with no content. While the
+ * accumulated text is placeholder-only nothing is emitted; the first delta
+ * that carries real content opens the block and replays the accumulated text,
+ * so no reasoning is lost. A leading `" "` placeholder is stripped at that
+ * point, because the gateway also uses it as a prefix of real reasoning.
+ */
+function* reasoningChunks(asm: BlockAssembler, delta: string): Generator<StreamChunk> {
+  if (delta === '') return
+  asm.reasoningContent += delta
+  if (asm.reasoningIndex >= 0) {
+    yield { type: 'reasoning-delta', index: asm.reasoningIndex, text: delta }
+    return
+  }
+  if (isEmptyReasoning(asm.reasoningContent)) return
+  const text = reasoningTextWithoutPlaceholder(asm.reasoningContent)
+  // Store the stripped text: `closeReasoning` emits `reasoningContent` as the
+  // authoritative `block-end`, so leaving the placeholder in would put it back.
+  asm.reasoningContent = text
+  asm.reasoningIndex = asm.nextIndex++
+  yield { type: 'block-start', index: asm.reasoningIndex, blockType: 'reasoning' }
+  yield { type: 'reasoning-delta', index: asm.reasoningIndex, text }
 }
 
 function* emitOpenAiToolCalls(asm: BlockAssembler): Generator<StreamChunk> {
@@ -670,17 +790,15 @@ function handleCliEvent(asm: BlockAssembler, event: unknown): StreamChunk[] {
     }
     case 'reasoning-delta': {
       chunks.push(...closeText(asm))
-      if (asm.reasoningIndex < 0) {
-        asm.reasoningIndex = asm.nextIndex++
-        chunks.push({ type: 'block-start', index: asm.reasoningIndex, blockType: 'reasoning' })
-      }
       const delta = stringValue(event.text) ?? ''
-      asm.reasoningContent += delta
-      chunks.push({ type: 'reasoning-delta', index: asm.reasoningIndex, text: delta })
+      chunks.push(...reasoningChunks(asm, delta))
       break
     }
     case 'reasoning-start':
       chunks.push(...closeText(asm))
+      // The gateway can start a new reasoning block without an explicit end for
+      // a placeholder one, so drop any accumulated placeholder text here.
+      if (asm.reasoningIndex < 0) asm.reasoningContent = ''
       break
     case 'reasoning-end':
       chunks.push(...closeReasoning(asm))
@@ -794,12 +912,7 @@ function handleOpenAIEvent(asm: BlockAssembler, event: unknown): StreamChunk[] {
     ?? ''
   if (reasoningDelta !== '') {
     chunks.push(...closeText(asm))
-    if (asm.reasoningIndex < 0) {
-      asm.reasoningIndex = asm.nextIndex++
-      chunks.push({ type: 'block-start', index: asm.reasoningIndex, blockType: 'reasoning' })
-    }
-    asm.reasoningContent += reasoningDelta
-    chunks.push({ type: 'reasoning-delta', index: asm.reasoningIndex, text: reasoningDelta })
+    chunks.push(...reasoningChunks(asm, reasoningDelta))
   }
 
   const contentDelta = stringValue(delta.content) ?? ''
@@ -881,9 +994,40 @@ function mapMessagesUsage(raw: unknown, previous?: TokenUsage): TokenUsage | und
 /** The harness block type one Messages content block maps to. */
 function messagesBlockType(native: Record<string, unknown>): MessagesBlockState['type'] | undefined {
   if (native.type === 'text') return 'text'
-  if (native.type === 'thinking') return 'reasoning'
+  // Anthropic redacts thinking content under its safety rules and sends an
+  // opaque `redacted_thinking` block instead. It maps to a reasoning block so
+  // the payload survives the round trip; the wire branch that sends it back
+  // is `redacted_thinking`, not `thinking`.
+  if (native.type === 'thinking' || native.type === 'redacted_thinking') return 'reasoning'
   if (native.type === 'tool_use') return 'tool-call'
   return undefined
+}
+
+/**
+ * Open a Messages thinking block that was held back while it was
+ * placeholder-only, allocating its harness index and its replay entry.
+ *
+ * The emitted delta carries the text accumulated so far, with a leading `" "`
+ * placeholder stripped, so nothing that arrived before the open is lost. The
+ * replay entry is created here rather than at `content_block_start` so
+ * `replayBlocks` stays dense and index-aligned with the emitted blocks — DSH
+ * discards the whole envelope when the two lengths disagree.
+ */
+function openMessagesReasoning(
+  asm: BlockAssembler,
+  state: MessagesBlockState,
+): StreamChunk[] {
+  const text = reasoningTextWithoutPlaceholder(state.text)
+  const chunkIndex = asm.nextIndex++
+  state.chunkIndex = chunkIndex
+  const entry: MessagesReplayBlock = { type: 'reasoning' }
+  recordReplaySignature(entry, state)
+  if (state.redacted) entry.redacted = true
+  asm.replayBlocks[chunkIndex] = entry
+  return [
+    { type: 'block-start', index: chunkIndex, blockType: 'reasoning' },
+    { type: 'reasoning-delta', index: chunkIndex, text },
+  ]
 }
 
 /**
@@ -916,6 +1060,31 @@ function handleMessagesEvent(asm: BlockAssembler, event: unknown): StreamChunk[]
       const native = isRecord(event.content_block) ? event.content_block : undefined
       const type = native ? messagesBlockType(native) : undefined
       if (wireIndex === undefined || type === undefined) break
+      // A thinking block opens LAZILY: the gateway reports "no thinking to
+      // show" as a `" "` placeholder (issue #145), and allocating a harness
+      // index here would render an empty Think row. The index is allocated by
+      // the first delta that carries real content, or at block stop.
+      if (type === 'reasoning') {
+        const redacted = native?.type === 'redacted_thinking'
+        asm.messagesBlocks.set(wireIndex, {
+          type,
+          // A thinking block's initial text lives in `thinking`; `text` is the
+          // spelling every other block type uses. A redacted block carries no
+          // text at all: its payload is opaque and only ever replayed.
+          text: redacted
+            ? REDACTED_REASONING_TEXT
+            : stringValue(native?.thinking) ?? stringValue(native?.text) ?? '',
+          // A redacted block's opaque `data` rides the signature slot, which is
+          // exactly where the next request reads it from to resend the block.
+          signature: stringValue(redacted ? native?.data : native?.signature) ?? '',
+          json: '',
+          id: '',
+          name: '',
+          redacted,
+          chunkIndex: -1,
+        })
+        break
+      }
       // Allocate the harness index only for a block this route can represent,
       // so replayBlocks stays aligned with the emitted block count.
       const chunkIndex = asm.nextIndex++
@@ -926,6 +1095,7 @@ function handleMessagesEvent(asm: BlockAssembler, event: unknown): StreamChunk[]
         json: '',
         id: stringValue(native?.id) ?? '',
         name: stringValue(native?.name) ?? '',
+        redacted: false,
         chunkIndex,
       }
       asm.messagesBlocks.set(wireIndex, state)
@@ -956,13 +1126,19 @@ function handleMessagesEvent(asm: BlockAssembler, event: unknown): StreamChunk[]
       } else if (delta.type === 'thinking_delta' && state.type === 'reasoning') {
         const text = stringValue(delta.thinking) ?? ''
         state.text += text
-        chunks.push({ type: 'reasoning-delta', index, text })
+        if (index >= 0) {
+          chunks.push({ type: 'reasoning-delta', index, text })
+        } else if (!isEmptyReasoning(state.text)) {
+          // First real content: open the block and replay what accumulated
+          // while it was still placeholder-only.
+          chunks.push(...openMessagesReasoning(asm, state))
+        }
       } else if (delta.type === 'signature_delta' && state.type === 'reasoning') {
         // Not model-visible content: it rides the replay envelope so the next
         // request can send the block back, never a reasoning delta.
         state.signature += stringValue(delta.signature) ?? ''
-        const entry = asm.replayBlocks[index]
-        if (entry) entry.signature = state.signature
+        const entry = index < 0 ? undefined : asm.replayBlocks[index]
+        if (entry) recordReplaySignature(entry, state)
       } else if (delta.type === 'input_json_delta' && state.type === 'tool-call') {
         const fragment = stringValue(delta.partial_json) ?? ''
         state.json += fragment
@@ -982,17 +1158,23 @@ function handleMessagesEvent(asm: BlockAssembler, event: unknown): StreamChunk[]
       const state = asm.messagesBlocks.get(wireIndex)
       if (!state) break
       asm.messagesBlocks.delete(wireIndex)
-      const index = state.chunkIndex
       if (state.type === 'text') {
         if (state.text.trim() !== '') asm.sawContent = true
-        chunks.push({ type: 'block-end', index, block: { type: 'text', text: state.text } })
+        chunks.push({ type: 'block-end', index: state.chunkIndex, block: { type: 'text', text: state.text } })
       } else if (state.type === 'reasoning') {
-        chunks.push({ type: 'block-end', index, block: { type: 'reasoning', text: state.text } })
+        // A block that never opened and holds nothing but the placeholder is
+        // dropped entirely: no block, no replay entry, no empty Think row.
+        if (state.chunkIndex < 0 && isEmptyReasoning(state.text)) break
+        if (state.chunkIndex < 0) chunks.push(...openMessagesReasoning(asm, state))
+        const text = reasoningTextWithoutPlaceholder(state.text)
+        const entry = asm.replayBlocks[state.chunkIndex]
+        if (entry) recordReplaySignature(entry, state)
+        chunks.push({ type: 'block-end', index: state.chunkIndex, block: { type: 'reasoning', text } })
       } else {
         if (state.id !== '') asm.sawContent = true
         chunks.push({
           type: 'block-end',
-          index,
+          index: state.chunkIndex,
           block: { type: 'tool-call', id: ToolCallId(state.id), name: state.name, arguments: state.json || '{}' },
         })
       }
@@ -1113,11 +1295,13 @@ export function containsLeakedDsmlToolCall(text: string): boolean {
   return DSML_TOOL_TAG_RE.test(prose)
 }
 
-function dsmlToolLeakError(): LlmError {
+function dsmlToolLeakError(where: 'text' | 'reasoning' = 'text'): LlmError {
+  const channel = where === 'reasoning' ? 'its reasoning block' : 'assistant text'
+  const channelZh = where === 'reasoning' ? '思考块' : '纯文本正文'
   return bilingual(
     'EMPTY_RESPONSE',
-    `Command Code leaked raw DSML tool-call markup into assistant text instead of emitting a structured tool call (trace: ${STREAM_TRACE_ENV}). Rejecting turn to retry`,
-    `上游将原始 DSML 工具调用标记泄漏为纯文本而非结构化工具调用（排查抓包：${STREAM_TRACE_ENV}），已拒绝本轮以便自动重试`,
+    `Command Code leaked raw DSML tool-call markup into ${channel} instead of emitting a structured tool call (trace: ${STREAM_TRACE_ENV}). Rejecting turn to retry`,
+    `上游将原始 DSML 工具调用标记泄漏到${channelZh}而非结构化工具调用（排查抓包：${STREAM_TRACE_ENV}），已拒绝本轮以便自动重试`,
   )
 }
 

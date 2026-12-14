@@ -137,6 +137,14 @@ export interface CommandCodeSettingsProps {
   discard(): void
   refreshUsage(): void
   refreshUsageAuto(): void
+  /**
+   * Re-read the Host settings document. The page opens with one, because the
+   * controller and its mirror outlive the panel: a change that landed while the
+   * page was closed (another tab, a Host-side account write) is invisible until
+   * something re-reads, and a forwarded update that never arrived leaves the
+   * panel showing the previous document.
+   */
+  refreshSettings?(): void
   openAnalytics?(): boolean
   useCommandCodePluginNavigation<T>(selector: (available: boolean) => T): T
   useCommandCodePluginUpdate<T>(selector: (update: PluginUpdateState) => T): T
@@ -384,17 +392,6 @@ export function ToggleField({
   )
 }
 
-/** Borderless stat cell in the concentric quota surface's telemetry strip. */
-function UsageStat({ label, value, sub, title }: { label: string; value: string; sub?: string | undefined; title?: string | undefined }) {
-  return (
-    <div className="cc-usageStat" title={title}>
-      <span className="cc-usageStatLabel">{label}</span>
-      <span className="cc-usageStatValue">{value}</span>
-      {sub !== undefined && sub !== '' ? <span className="cc-usageStatSub">{sub}</span> : null}
-    </div>
-  )
-}
-
 /** GPU-composited `translateX` window-limit progress bar. */
 function UsageWindow({
   label,
@@ -453,6 +450,7 @@ function AccountReport({ entry, fetchedAt, t, headless = false }: {
   t: Translate<SettingsCommandCodeKey>
   headless?: boolean
 }) {
+  const [usageScope, setUsageScope] = useState<'today' | 'period'>('today')
   const report = entry.report
   const account = report.account
   const accountName = account === undefined ? '' : account.userName || account.name
@@ -472,7 +470,16 @@ function AccountReport({ entry, fetchedAt, t, headless = false }: {
   const depleted = credits !== undefined && monthlyKnown && credits.monthlyCredits <= 0
   const hasBalance = label !== '' || updatedText !== ''
   const hasWindows = credits?.fiveHour !== undefined || credits?.weekly !== undefined
-  const hasStats = report.usage !== undefined
+  const hasStats = report.usage !== undefined || report.todayUsage !== undefined
+  const hasBothUsage = report.todayUsage !== undefined && report.usage !== undefined
+  const activeScope = report.todayUsage !== undefined && (usageScope === 'today' || report.usage === undefined) ? 'today' : 'period'
+  const activeUsage = activeScope === 'today' ? report.todayUsage : report.usage
+  const hasBothHero = hasBalance && activeUsage !== undefined
+  const usageTitle = activeUsage === undefined ? undefined : compactCountTitle([
+    [t('usageRequests'), activeUsage.totalCount],
+    [t('usageCompleted'), activeUsage.completedCount],
+    [t('usageFailed'), activeUsage.failedCount],
+  ] as const)
 
   return (
     <div className="cc-accountReport">
@@ -500,58 +507,76 @@ function AccountReport({ entry, fetchedAt, t, headless = false }: {
 
       {hasBalance || hasWindows || hasStats ? (
         <div className="cc-usageSurface">
-          {hasBalance ? (
-            <div className={depleted ? 'cc-balance cc-balanceEmpty' : 'cc-balance'}>
-              <div className="cc-balanceRow">
-                <span className="cc-balanceLabel">{label}</span>
-                {updatedText !== '' ? <span className="cc-balanceLabel">{updatedText}</span> : null}
-              </div>
-              {credits !== undefined ? (
-                <div className="cc-balanceRow">
-                  <span className="cc-balanceValue">{monthlyKnown ? formatMoney(Math.max(0, quotaValue(credits.monthlyCredits, scale))) : '—'}</span>
-                  <span className="cc-balanceSub">
-                    {`${t('usagePurchased')} ${credits.purchasedReported === false ? '—' : formatMoney(credits.purchasedCredits)} · ${t('usageFree')} ${credits.freeReported === false ? '—' : formatMoney(credits.freeCredits)}`}
+          {hasBalance || activeUsage !== undefined ? (
+            <div className={hasBothHero ? 'cc-usageHero' : 'cc-usageHero cc-usageHeroSingle'}>
+              {hasBalance ? (
+                <div className={depleted ? 'cc-balance cc-balanceEmpty' : 'cc-balance'}>
+                  <div className="cc-balanceRow">
+                    <span className="cc-balanceLabel">{label}</span>
+                    {updatedText !== '' && !hasBothHero ? <span className="cc-balanceLabel">{updatedText}</span> : null}
+                  </div>
+                  {credits !== undefined ? (
+                    <>
+                      <span className="cc-balanceValue">{monthlyKnown ? formatMoney(Math.max(0, quotaValue(credits.monthlyCredits, scale))) : '—'}</span>
+                      <span className="cc-balanceSub">
+                        {`${t('usagePurchased')} ${credits.purchasedReported === false ? '—' : formatMoney(credits.purchasedCredits)} · ${t('usageFree')} ${credits.freeReported === false ? '—' : formatMoney(credits.freeCredits)}`}
+                      </span>
+                    </>
+                  ) : null}
+                  {depleted ? <p className="cc-balanceNote" role="status">{t('usageMonthlyDepleted')}</p> : null}
+                </div>
+              ) : null}
+
+              {activeUsage !== undefined ? (
+                <div className="cc-usageHeroSpend">
+                  <div className="cc-usageStatsHead">
+                    <span className="cc-balanceLabel">{activeScope === 'today' ? t('usageTodaySpend') : t('usageCost')}</span>
+                    {hasBothUsage ? (
+                      <div className="cc-usageSeg" role="group" aria-label={t('usageToday')}>
+                        <button
+                          type="button"
+                          className={activeScope === 'today' ? 'cc-usageSegBtn cc-usageSegBtnActive' : 'cc-usageSegBtn'}
+                          aria-pressed={activeScope === 'today'}
+                          onClick={() => setUsageScope('today')}
+                        >
+                          {t('usageToday')}
+                        </button>
+                        <button
+                          type="button"
+                          className={activeScope === 'period' ? 'cc-usageSegBtn cc-usageSegBtnActive' : 'cc-usageSegBtn'}
+                          aria-pressed={activeScope === 'period'}
+                          onClick={() => setUsageScope('period')}
+                        >
+                          {t('usagePeriodSection')}
+                        </button>
+                      </div>
+                    ) : updatedText !== '' ? <span className="cc-balanceLabel">{updatedText}</span> : null}
+                  </div>
+                  <div className="cc-usageHeroValueRow">
+                    <span
+                      className="cc-balanceValue"
+                      title={Number(activeUsage.totalCost.toFixed(2)) !== Number(activeUsage.totalCost.toFixed(4)) ? formatMoneyExact(activeUsage.totalCost) : undefined}
+                    >
+                      {formatMoney(activeUsage.totalCost)}
+                    </span>
+                    <span className="cc-balanceSub">{formatTokensCompact(activeUsage.totalTokensIn + activeUsage.totalTokensOut)} tok</span>
+                  </div>
+                  <span className="cc-usageHeroMeta" title={usageTitle}>
+                    {`${formatCompactCount(activeUsage.totalCount)} ${t('usageRequests')} · ${formatSuccessRate(activeUsage.successRate)}% · ${formatTokensCompact(activeUsage.totalTokensIn)} ${t('usageTokensIn')} / ${formatTokensCompact(activeUsage.totalTokensOut)} ${t('usageTokensOut')}`}
                   </span>
                 </div>
               ) : null}
-              {depleted ? <p className="cc-balanceNote" role="status">{t('usageMonthlyDepleted')}</p> : null}
             </div>
           ) : null}
 
           {hasWindows && credits !== undefined ? (
-            <div className="cc-usageWindows">
+            <div className={hasBalance || activeUsage !== undefined ? 'cc-usageWindows cc-usageWindowsSplit' : 'cc-usageWindows'}>
               {credits.fiveHour !== undefined ? (
                 <UsageWindow label={t('usageFiveHour')} limit={credits.fiveHour} scale={scale} t={t} />
               ) : null}
               {credits.weekly !== undefined ? (
                 <UsageWindow label={t('usageWeekly')} limit={credits.weekly} scale={scale} t={t} />
               ) : null}
-            </div>
-          ) : null}
-
-          {report.usage !== undefined ? (
-            <div className="cc-usageStatsStrip">
-              <UsageStat
-                label={t('usageRequests')}
-                value={formatCompactCount(report.usage.totalCount)}
-                sub={`${t('usageFailed')} ${formatCompactCount(report.usage.failedCount)}`}
-                title={compactCountTitle([
-                  [t('usageRequests'), report.usage.totalCount],
-                  [t('usageCompleted'), report.usage.completedCount],
-                  [t('usageFailed'), report.usage.failedCount],
-                ] as const)}
-              />
-              <UsageStat label={t('usageSuccessRate')} value={`${formatSuccessRate(report.usage.successRate)}%`} />
-              <UsageStat
-                label={t('usageCost')}
-                value={formatMoneyExact(report.usage.totalCost)}
-                sub={`${formatMoney(report.usage.totalCredits)} credits`}
-              />
-              <UsageStat
-                label={t('usageTokens')}
-                value={formatTokensCompact(report.usage.totalTokensIn + report.usage.totalTokensOut)}
-                sub={`${formatTokensCompact(report.usage.totalTokensIn)} ${t('usageTokensIn')} / ${formatTokensCompact(report.usage.totalTokensOut)} ${t('usageTokensOut')}`}
-              />
             </div>
           ) : null}
         </div>
@@ -1432,6 +1457,13 @@ interface AccountRowModel {
   usage: CommandCodeAccountUsage | undefined
 }
 
+/**
+ * The slot id the Host gives an account that has a literal key and no reference
+ * name (`src/index.ts` `slots()`: `refName ?? `account-${index + 2}``). Those are
+ * the only accounts the settings document cannot express as a row of its own.
+ */
+const POSITIONAL_ACCOUNT_ID = /^account-\d+$/
+
 function accountRows(state: SettingsPageState, usage: UsagePageState, t: Translate<SettingsCommandCodeKey>): AccountRowModel[] {
   const report = new Map((usage.report?.accounts ?? []).map((entry) => [entry.id, entry]))
   const defaultUsage = report.get('default')
@@ -1465,6 +1497,13 @@ function accountRows(state: SettingsPageState, usage: UsagePageState, t: Transla
   const known = new Set(rows.map((row) => row.id))
   for (const entry of usage.report?.accounts ?? []) {
     if (known.has(entry.id)) continue
+    // 设置文档里一定有「按引用名」的账号；报告里带了引用名却对不上的条目只能是旧
+    // 快照（删除之前发出的报告，或镜像还没收到变更）。把它画成没有操作入口的一行
+    // 只会让用户以为账号还在——设置已经确认的事实优先。宿主给没有引用名的字面量
+    // 账号编号为 `account-N`，那才是设置页无法表达、只能靠报告展示的行。
+    // 当前选中的账户始终保留：它的「取消固定」入口必须可达，否则页面会锁在一个
+    // 用户看不见的行上。
+    if (state.available && entry.id !== state.activeAccount && !POSITIONAL_ACCOUNT_ID.test(entry.id)) continue
     known.add(entry.id)
     rows.push({
       id: entry.id,
@@ -2471,6 +2510,12 @@ function SaveFooter({ view, state, t, onDiscard, onSave, onLocate }: {
 /** The settings page body (Variant A): native header + 4 flat groups + sticky `SettingsForm` footer. */
 export function CommandCodeSettingsPage(props: CommandCodeSettingsProps) {
   const { t } = props
+  // Read the Host document once per opening, never on every render: the slot's
+  // injected face can be a fresh object each render, which would otherwise turn
+  // this into a read loop.
+  const refreshSettings = useRef(props.refreshSettings)
+  useEffect(() => { refreshSettings.current = props.refreshSettings })
+  useEffect(() => { refreshSettings.current?.() }, [])
   const state = props.useCommandCodeSettings((snapshot) => snapshot)
   const usage = props.useCommandCodeUsage((snapshot) => snapshot)
   const login = props.useCommandCodeLogin((snapshot) => snapshot)

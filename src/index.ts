@@ -366,6 +366,21 @@ export interface Config {
    * `lang` is absent from a programmatically built config.
    */
   lang?: string
+  /**
+   * Wire-protocol override (issue #145). Unset/`auto` keeps the shipped
+   * routing: billing and cache facts pick the transport, with the Provider API
+   * as the fallback. `'openai'` prefers `/provider/v1/chat/completions`,
+   * `'cli'` forces `/alpha/generate`, and `'messages'` forces the Anthropic
+   * Messages translation layer at `/provider/v1/messages`.
+   *
+   * The Messages endpoint is the one transport where a non-Claude model can
+   * leak DSML tool-call markup into its thinking block and lose every replayed
+   * thinking signature (issue #145), so this is the escape hatch a user needs
+   * in order to leave it without patching the plugin. It relaxes routing, not
+   * safety: the leak detectors fire on every transport, so switching here
+   * changes the failure mode, never whether a fabricated turn is rejected.
+   */
+  protocol?: 'auto' | 'cli' | 'openai' | 'messages'
 }
 
 /**
@@ -436,6 +451,9 @@ export const Config: z<Config> = z.object(markVolatileFields({
   // (and usually what it costs), so nobody gets ZDR routing by accident.
   zdr: z.boolean().default(false),
   lang: z.string().pattern(/^(zh|en)$/).default('zh' as const),
+  // Issue #145: the escape hatch out of the Messages translation layer. Absent
+  // means `auto`, so an untouched document keeps the shipped routing.
+  protocol: z.union(['auto', 'cli', 'openai', 'messages']),
 }, ['apiKey']))
 
 /** One resolution's complete request facts: connection plus credential reference. */
@@ -491,7 +509,20 @@ export function resolveAdapterOptions(config: Config): ResolvedCommandCodeOption
     quotaModel: typeof config.quotaModel === 'string' && config.quotaModel.trim() !== ''
       ? config.quotaModel.trim()
       : undefined,
+    // 协议覆盖（issue #145）：schema 收口了枚举，程序化构造可能绕过它，
+    // 未知值回落到 auto（= 未设置），而不是把一个未经校验的字符串交给连接。
+    // auto 与未设置同义，两者都不写出该字段（exactOptionalPropertyTypes）。
+    ...(isProtocolOverride(config.protocol) && config.protocol !== 'auto'
+      ? { protocol: config.protocol }
+      : {}),
   }
+}
+
+/** Narrow a programmatic config value to the protocol override enum. */
+function isProtocolOverride(
+  value: unknown,
+): value is 'auto' | 'cli' | 'openai' | 'messages' {
+  return value === 'auto' || value === 'cli' || value === 'openai' || value === 'messages'
 }
 
 /** Narrow a programmatic config value to the title-effort enum. */
@@ -785,7 +816,7 @@ export function apply(ctx: Context, config: Config): void {
   // Per-account usage for the /commandcode dashboard and the settings
   // page's account card: every pool account (configured or not) gets one
   // entry, each fetched with its own key so plan/credit facts never mix.
-  const usageReports = async (): Promise<CommandCodeAccountsReport> => {
+  const usageReports = async (todaySince?: string): Promise<CommandCodeAccountsReport> => {
     const connection = options()
     const accounts = scopedPool(connection)
     // describeAccounts (not deduped) so two slots sharing one credential are
@@ -796,7 +827,7 @@ export function apply(ctx: Context, config: Config): void {
       const key = keyed.get(slot.id)
       if (key === undefined) return { failures: [] }
       try {
-        const report = await adapter.getUsage(key, connection)
+        const report = await adapter.getUsage(key, connection, { todaySince })
         // 先把报告里已超限的窗口记进账号池，再算徽标：否则卡片显示「每周 100%」，
         // 自动模式却仍把它当可用的第一个账号（issue #105）。
         if (report.credits !== undefined) {
