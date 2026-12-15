@@ -4,6 +4,39 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.21.1] - 2026-12-15
+
+### Fixed
+
+- **CLI transport gateway admission** ([#157](https://github.com/Mars-Sea/dsh-commandcode-provider/issues/157)). Requests routed through the CLI generate endpoint (`/v1/generate`) now send `User-Agent: cli` alongside `x-command-code-version` and `x-cli-environment`, removing the lower-case harness `user-agent` header first so `fetch` does not concatenate both values. Provider API routes keep the harness attribution unchanged.
+- **Automatic `/chat/completions` fallback when `/messages` refuses images on dual-endpoint models** ([#158](https://github.com/Mars-Sea/dsh-commandcode-provider/issues/158)). Under `protocol: auto`, when a model advertising both `/messages` and `/chat/completions` (such as `deepseek/deepseek-v4.1-flash`) sends an image-bearing turn (user attachment or paired `read_image` tool result) and `/provider/v1/messages` rejects it with `HTTP 400 invalid_request_error` (excluding context/output/node limits, malformed assistant turns and account credit/quota refusals), the adapter rebuilds the body for `/provider/v1/chat/completions` and retries once. Only a successful fallback records a short 10-minute per-(gateway, model) image bypass so follow-up image turns skip the extra 400 while plain-text turns keep `/messages` Prompt Cache hits and expiry automatically re-probes `/messages` once upstream recovers. Messages-only models (Claude) never fall back; an explicit `protocol: messages` stays on `/messages` with a targeted error message instead of the generic model/plan wording.
+- **Actionable settings save failure notices and unclipped error display.** `settingsWriteNotice()` now translates common host write rejections into plain user guidance (while keeping the raw `Host returned: …` diagnostic suffix): writer-lock timeouts (`FILE_LOCK_TIMEOUT` / `timed out waiting for the writer lock`, e.g. while another plugin updates — with a fallback hint to restart DSH or remove a stale `.lock` file), write permission refusals (`EACCES`/`EPERM`/`EROFS`), higher-priority config overrides, and mid-reload entry invalidation. Settings-page error text (`.cc-saveTextError`) and the Models-page provider card error notice (`.cc-failed`, which previously clipped at 260 px with no tooltip) now wrap up to two lines and expose the full text via `title`. Several overly technical failure strings in settings save, browser sign-in and account enrollment were clarified in both Chinese and English.
+
+### Added
+
+- **Model release badges.** `KNOWN_RELEASE_BADGES` (`info` tone) advertises maintained build markers in the model selector when no active deal owns the badge slot — starting with `1214` on `deepseek/deepseek-v4.1-flash`. Active promotions still take precedence and fall back to the release badge once they expire.
+
+### Changed
+
+- **Package manifest, docs and helper scripts cleanup.** Removed the unused `@deepseek-ai/dsh-scope` peer dependency, included `docs/issue-64-cache-review.md` and `docs/模型成本与性能分析.md` in the published `files` list, updated README / detail docs and code comments to reflect `/v1/*` routes, release badges, monthly quota bars and the verified `0.3.0-alpha.1` / `rc.1` / `rc.2` engine matrix, fixed the `.tsx` type-import suffix in `src/client/panel-slots.ts`, and removed maintainer-specific local paths from `scripts/probe-cache-live.mjs` and `scripts/replay-batch.sh`.
+
+## [0.21.0] - 2026-12-14
+
+### Added
+
+- **Per-model ZDR exceptions** ([#155](https://github.com/Mars-Sea/dsh-commandcode-provider/issues/155)). `zdrOverrides` maps a catalog model id to a boolean: `false` sends that model's requests without `x-cmd-zdr: 1` while the global `zdr` switch is on, so a fast model without a ZDR-capable upstream stays usable without giving up ZDR everywhere else. Only `false` removes the header — `true` and absent entries follow the global switch, and the whole table is inert while `zdr: false`. Unset keeps the previous behaviour exactly. The Web settings page adds a **ZDR exception models** multi-select below the ZDR switch whose options are tagged `支持 ZDR` / `不支持 ZDR` (`Supports ZDR` / `No ZDR`) from the maintained snapshot; the `commandcode/models` Remote now carries that capability bit so the picker can show it. A `422 cmd_zdr_no_providers` refusal now distinguishes an enforced ZDR request with no capacity at that moment, a model already disabled by `zdrOverrides`, and the global switch being off, instead of always claiming ZDR was enforced.
+- Tests cover the config schema, the per-model header decision, the 422 copy, the settings save and the picker UI wiring — 1393 tests passing.
+
+### Changed
+
+- **The model-selector search clear control is no longer mistaken for a dialog close button.** It only appears while the query has text and shows the localized `清除搜索` (`Clear search`) label instead of the menu primitive's bare top-right X. This applies to every model multi-select, including **ZDR exception models** and **visible models**.
+
+## [0.20.2] - 2026-12-14
+
+### Added
+
+- **Support DeepSeek Harness `0.3.0-rc.1` and `0.3.0-rc.2`.** Both releases are recorded as verified engines in `dsh.compatibility.dshReleases` and in every `@deepseek-ai/dsh-*` peer disjunction; the peer list also accepts the `@deepseek-ai/cordis@4.2.0` and `@deepseek-ai/schemastery@3.20.0` they ship with. No plugin source changed: the rc.1 / rc.2 upgrade guides only retire the rewind bundle and move Computer Use into a built-in plugin setting, surfaces this plugin does not use. The engine-load and isolated-install matrices pass on all eight verified releases.
+
 ## [0.20.1] - 2026-12-14
 
 ### Fixed

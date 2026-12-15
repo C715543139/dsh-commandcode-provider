@@ -68,7 +68,7 @@ import {
   transportBudgetMessage,
   transportResetAction,
 } from './transport-retry.ts'
-import { KNOWN_PLANS } from './capabilities.ts'
+import { KNOWN_PLANS, supportsZeroDataRetention } from './capabilities.ts'
 import { markVolatileFields, unwrapVolatileConfig } from './config-volatile.ts'
 import {
   CONTEXT_WINDOW_MAX,
@@ -77,6 +77,7 @@ import {
   readContextWindowOverrides,
 } from './context-window.ts'
 import { readModelNames } from './model-names.ts'
+import { readZdrOverrides } from './zdr.ts'
 import {
   MAX_OUTPUT_TOKEN_LIMIT,
   OMIT_OUTPUT_TOKENS,
@@ -269,7 +270,7 @@ export interface Config {
    * 运行时学到的输出上限、以及网关总上限（131 072）三者取最小。填正整数＝
    * 再与推导值取最小，永远不会突破三者；越界值由配置校验拒绝。
    * 填 `0`＝**不发送** `max_tokens` 字段，把单轮输出规模交回平台自行限制——
-   * 这是报告者要的「不再被硬切」，但仅 CLI（`/alpha/generate`）与 OpenAI
+   * 这是报告者要的「不再被硬切」，但仅 CLI（`/v1/generate`）与 OpenAI
    * （`/provider/v1/chat/completions`）两条传输支持：Anthropic Messages 端点
    * 必填该字段，缺失会被上游拒绝，因此 Claude 链路仍按推导值发送。
    * 宿主显式传入的每次调用预算（如会话标题的 64）优先于此设置。
@@ -356,6 +357,15 @@ export interface Config {
    */
   zdr?: boolean
   /**
+   * 按目录模型 id 覆盖 ZDR（issue #155）：`false` 让该模型在全局 {@link zdr}
+   * 开启时不发 `x-cmd-zdr: 1`（设置页里的「ZDR 例外模型」）；`true` 或缺省沿用
+   * 全局选择。整张表只在全局开启时生效：`zdr: false` 时无效（全部放开），
+   * 且 `true` 不会单独开启 ZDR——开启始终是全局 opt-in。默认空表＝行为与
+   * 之前完全一致。命中例外的模型不受 ZDR 保护；设置页的「ZDR 例外模型」
+   * 选择器会给每个选项标注它是否支持 ZDR。
+   */
+  zdrOverrides?: Record<string, boolean>
+  /**
    * Language override for the `/commandcode` Host-side command's user-facing
    * copy. Host commands cannot read the client's `ctx.locale`, so this is the
    * explicit knob: `'zh'` or `'en'`, defaulting to `'zh'`. The web settings
@@ -370,7 +380,7 @@ export interface Config {
    * Wire-protocol override (issue #145). Unset/`auto` keeps the shipped
    * routing: billing and cache facts pick the transport, with the Provider API
    * as the fallback. `'openai'` prefers `/provider/v1/chat/completions`,
-   * `'cli'` forces `/alpha/generate`, and `'messages'` forces the Anthropic
+   * `'cli'` forces `/v1/generate`, and `'messages'` forces the Anthropic
    * Messages translation layer at `/provider/v1/messages`.
    *
    * The Messages endpoint is the one transport where a non-Claude model can
@@ -450,6 +460,8 @@ export const Config: z<Config> = z.object(markVolatileFields({
   // Off by default: turning it on changes which upstream serves the request
   // (and usually what it costs), so nobody gets ZDR routing by accident.
   zdr: z.boolean().default(false),
+  // 按模型 ZDR 例外（issue #155）：空表＝沿用上面的全局开关。
+  zdrOverrides: z.dict(z.boolean()),
   lang: z.string().pattern(/^(zh|en)$/).default('zh' as const),
   // Issue #145: the escape hatch out of the Messages translation layer. Absent
   // means `auto`, so an untouched document keeps the shipped routing.
@@ -509,6 +521,9 @@ export function resolveAdapterOptions(config: Config): ResolvedCommandCodeOption
     quotaModel: typeof config.quotaModel === 'string' && config.quotaModel.trim() !== ''
       ? config.quotaModel.trim()
       : undefined,
+    // 按模型 ZDR 例外（issue #155）：程序化构造可能绕过 schema，这里像
+    // modelVisibility 一样清洗成布尔表；无条目读为未设置。
+    zdrOverrides: readZdrOverrides(config.zdrOverrides),
     // 协议覆盖（issue #145）：schema 收口了枚举，程序化构造可能绕过它，
     // 未知值回落到 auto（= 未设置），而不是把一个未经校验的字符串交给连接。
     // auto 与未设置同义，两者都不写出该字段（exactOptionalPropertyTypes）。
@@ -929,6 +944,10 @@ export function apply(ctx: Context, config: Config): void {
           name: model.name,
           ...(tier === undefined ? {} : { tier }),
           ...(allowance === undefined ? {} : { allowance }),
+          // The settings page's ZDR exception picker labels each choice as
+          // ZDR-capable or not (issue #155). The default allowlist shows
+          // every model, so the browser cannot import the snapshot itself.
+          zdr: supportsZeroDataRetention(model.id),
         }
       }),
     }

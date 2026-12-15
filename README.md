@@ -18,7 +18,7 @@ Unofficial [DeepSeek Harness](https://deepseek-harness.github.io/deepseek-harnes
 
 | | |
 |---|---|
-| Verified engines | dsh `0.2.2-rc.1` through `0.2.2-rc.5`, and `0.3.0-alpha.1` |
+| Verified engines | dsh `0.2.2-rc.1` through `0.2.2-rc.5`, and `0.3.0-alpha.1`, `0.3.0-rc.1`, `0.3.0-rc.2` |
 | Node.js | **`>=24.9`** — raised from 22 in 0.16.0, see [Node.js 24.9 or newer](#nodejs-249-or-newer-is-required) |
 | Install — web | `dsh plugin --profile web add @mars-sea/dsh-commandcode-provider@latest` |
 | Install — terminal | `dsh plugin --profile dsh-tui add @mars-sea/dsh-commandcode-provider@latest` |
@@ -30,7 +30,7 @@ Unofficial [DeepSeek Harness](https://deepseek-harness.github.io/deepseek-harnes
 
 - **Plugin bundle** — one `dsh plugin add` installs a `commandcode` provider route with the live model catalog.
 - **Settings page** — accounts (keys, browser sign-in, live quota, dedicated models), model visibility, privacy switches, connection options.
-- **Annotated catalog** — plan tier, deal/`FREE` badge, peak/off-peak, image support and context window in the picker; free models first.
+- **Annotated catalog** — plan tier, deal/`FREE` badge, release/version badge, peak/off-peak, image support and context window in the picker; free models first.
 - **Custom model names** — override a model's display name by catalog id so external tools that match on the name string (peak-hour reminders, cache-pricing plugins) keep working; the model id, request body, pricing and picker order are unchanged.
 - **Multi-account rotation** — an exhausted account hands over to the next one; pin a preferred account or route models to dedicated ones.
 - **Browser sign-in** — run the official authorization flow from the settings page; the approved key lands in the local credential store.
@@ -38,7 +38,7 @@ Unofficial [DeepSeek Harness](https://deepseek-harness.github.io/deepseek-harnes
 - **Session and turn cost estimates** — published-rate estimates (`≈`) beside the composer token counter and in completed turn footers, priced per request from durable session history.
 - **Model analysis** — tokens, estimated cost, response timing and failures by session or date range. [Scope](docs/模型成本与性能分析.md).
 - **Web search** — the dsh `web_search` tool is served by Command Code (`/v1/web-search`) with the same key and endpoint as chat.
-- **Zero data retention** — optional ZDR routing (`x-cmd-zdr: 1`), off by default.
+- **Zero data retention** — optional ZDR routing (`x-cmd-zdr: 1`), off by default; per-model exception list.
 - **Context & output limits** — override the metered context window globally or per model, and cap or omit the per-turn `max_tokens`.
 - **Reasoning effort & images** — effort levels in the picker; Vision models accept images.
 - **Terminal UI** — the same install serves a [dsh-TUI](#terminal-ui-dsh-tui) profile with its own `/settings` → Command Code page.
@@ -63,7 +63,7 @@ Unofficial [DeepSeek Harness](https://deepseek-harness.github.io/deepseek-harnes
 dsh plugin --profile web add @mars-sea/dsh-commandcode-provider@latest
 ```
 
-The current source admits DSH **`>=0.2.2-rc.1 <0.2.3-0`** and **`>=0.2.3-alpha.2 <0.2.4-0`**. Profiles on previously supported `0.2.1` RC or `0.2.2` alpha versions can use the `0.18.4` maintenance release. If your engine is `0.2.3-alpha.1`, update to `0.2.3-alpha.2` first. The eight tested versions are recorded in `dsh.compatibility.dshReleases`.
+The current source admits DSH **`>=0.2.2-rc.1 <0.2.3-0`** and **`>=0.3.0-alpha.1 <0.3.1-0`**. Profiles on previously supported `0.2.1` RC or `0.2.2` alpha versions can use the `0.18.4` maintenance release. The `0.2.3-alpha.*` pre-releases are not supported. The eight tested versions (`0.2.2-rc.1` through `0.2.2-rc.5`, plus `0.3.0-alpha.1`, `0.3.0-rc.1` and `0.3.0-rc.2`) are recorded in `dsh.compatibility.dshReleases`.
 
 ### Node.js 24.9 or newer is required
 
@@ -172,7 +172,7 @@ With several Command Code subscriptions, the plugin **switches to the next accou
 - **Dedicated models** — expand an account and pick its **Dedicated models** from the live catalog. Those requests serve from that account while it is usable; an exhausted account falls back to the normal rotation. A model belongs to one account at a time (stored as `modelAccountRules`).
 - **Show only favorite models** — the **Visible models** picker in the **Models & context** card keeps only the checked models in the picker; unchecked shows all (the default).
 
-Each account row shows its plan, status and 5-hour/weekly meters; expand it for the full report, or run `/commandcode`. When a refreshed report shows a spent window, that account also leaves automatic selection until the window resets. The equivalent YAML is in [Configure](#configure).
+Each account row shows its plan, status and 5-hour, weekly and monthly meters; expand it for the full report, or run `/commandcode`. When a refreshed report shows a spent window, that account also leaves automatic selection until the window resets. The equivalent YAML is in [Configure](#configure).
 
 ## Configure
 
@@ -202,6 +202,8 @@ llm-commandcode:
   showSidebarQuota: true                 # optional: sidebar plans & quota card (default off)
   # quotaModel: deepseek/deepseek-v4.1-flash  # optional: express Go/GOAT/Pro quota in this GOAT model's allowance
   zdr: true                              # optional: zero-data-retention upstreams only (default off)
+  # zdrOverrides:                        # optional: per-model ZDR exceptions; only used while zdr is on
+  #   deepseek/deepseek-v4.1-flash-fast: false
   # contextWindow: 131072                # optional: custom context length for every model
   # contextWindowOverrides:              # optional: per-model context lengths; wins over contextWindow
   #   deepseek/deepseek-v4-pro: 65536
@@ -236,8 +238,9 @@ Command Code can serve a request only through upstreams that retain no prompts o
 
 **Off by default.** Turn it on with the *"Zero data retention (ZDR)"* toggle (`zdr`) in the Privacy & security card, or in your profile config.
 
-- The header is sent on **every chat request** while ZDR is on. A model without an available ZDR upstream fails with `422 cmd_zdr_no_providers`; the request is never retried without the header.
-- If a refusal still happens (coverage churn, or no spare ZDR capacity at that moment), the error names the cause and how to turn ZDR off instead of surfacing as a bare HTTP 422.
+- While ZDR is on, the header is sent on **every chat request** except a model you exempt below. A model without an available ZDR upstream fails with `422 cmd_zdr_no_providers`; the request is never retried without the header.
+- **Per-model exceptions** (`zdrOverrides`, issue #155): set `zdrOverrides: { 'catalog/model-id': false }` in the config, or pick the models under **ZDR exception models** right below the ZDR switch on the settings page. Those models are sent **without** `x-cmd-zdr: 1` even while ZDR is on, so they may be served by upstreams that retain prompts. Each option in that picker is labelled `支持 ZDR` / `不支持 ZDR` (`Supports ZDR` / `No ZDR`) from the maintained snapshot, so models with no ZDR-capable upstream are easy to spot. Only `false` removes the header; `true` and absent entries follow the global switch, and the whole table is inert while `zdr` is off. Unset (the default) behaves exactly as before.
+- If a refusal still happens (coverage churn, or no spare ZDR capacity at that moment), the error names the cause and how to turn ZDR off — or add a per-model exception — instead of surfacing as a bare HTTP 422. For a model already exempted by `zdrOverrides`, the message says ZDR is off for that model rather than claiming it was enforced.
 - **ZDR usually costs more**: capacity is limited and billed at each upstream's pass-through rates, and which upstream serves a request can change per request. The session-cost readout keeps quoting the ordinary catalog rates; the real per-request price shows in Command Code's Studio usage page.
 
 ## Notes & limitations
@@ -245,7 +248,7 @@ Command Code can serve a request only through upstreams that retain no prompts o
 - **Image input is model-gated** — only Vision models accept images; text-only models refuse them, and dsh rejects switching a text-only model into an image-bearing session. The adapter reports the size actually put on the wire (long edge 1568, encoded bytes capped at 1 MiB), and the provider caps a single request (around 50 MB, undocumented); images beyond that budget are replaced by a short "image omitted" note, and an over-sized request is retried once with a smaller image budget.
 - **No `stop` sequences** — requests carrying one fail.
 - **Historical reasoning is replayed on both transports** so a tool-calling loop keeps its chain of thought: `/provider/v1/chat/completions` passes it back as `reasoning_content`, `/v1/generate` carries it as a `reasoning` block inside the rebuilt assistant turn. Only tool calls with a paired tool result are replayed. A turn that recorded no reasoning at all — one produced before a mid-session switch away from a non-thinking model — is filled with a short placeholder when the target model thinks, so a model switch no longer kills the conversation.
-- **API routes follow the official CLI** (command-code@1.95.0): chat, billing, usage and search all use `/v1/*`. A base URL that still serves only the older `/alpha/*` spelling is detected once — a 404 on the generate route — and the process falls back to it for every later request.
+- **API routes follow the official CLI** (since command-code@1.95.0): chat, billing, usage and search all use `/v1/*`. A base URL that still serves only the older `/alpha/*` spelling is detected once — a 404 on the generate route — and the process falls back to it for every later request.
 - **Tool parameter schemas are normalized** to the object root the provider requires, so a tool declared without one (a third-party plugin's hand-written schema, an MCP server's `inputSchema`, a generated root `$ref`) no longer fails the turn with `schema must be a JSON Schema of 'type: "object"'`.
 - **Automatic retries apply to the direct `commandcode` route** — bounded retries (including `REASONING_LIMIT`) and per-step budgets are scoped to `provider === 'commandcode'`. Wrapper providers (such as a custom hedging adapter delegating to `commandcode`) must declare their own `providerRetryPolicy()` if they want the same retry coverage.
 - The model catalog is browsable without a key; chat requests need one.
@@ -264,6 +267,7 @@ The plugin only communicates between your local dsh profile and your Command Cod
 ```sh
 npm install
 npm run typecheck   # tsc --noEmit
+npm test            # node --test via tsx
 npm run build       # tsdown -> lib/
 ```
 

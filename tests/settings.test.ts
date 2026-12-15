@@ -999,6 +999,28 @@ test('loads the model catalog through the api models seam', async () => {
   assert.equal(controller.state().catalogFailed, false)
 })
 
+test('catalog rows keep the optional ZDR capability label; malformed flags drop (issue #155)', async () => {
+  const api = makeApi({
+    models: async () => ({
+      ok: true as const,
+      value: {
+        models: [
+          { id: 'a', name: 'A', zdr: true },
+          { id: 'b', name: 'B', zdr: false },
+          { id: 'c', name: 'C', zdr: 'yes' },
+        ],
+      },
+    }),
+  })
+  const { controller } = makeController({ api })
+  await flush()
+  assert.deepEqual(controller.state().catalogModels, [
+    { id: 'a', name: 'A', zdr: true },
+    { id: 'b', name: 'B', zdr: false },
+    { id: 'c', name: 'C' },
+  ])
+})
+
 test('the catalog keeps entries without a tier (older Hosts) and drops malformed ones', async () => {
   const api = makeApi({
     models: async () => ({
@@ -1468,6 +1490,61 @@ test('stored custom names render as clean rows; discard clears a staged map', ()
   controller.discard()
   assert.deepEqual(controller.state().modelNames, [{ model: 'm', text: 'Name' }])
   assert.equal(controller.state().dirty, false)
+})
+
+test('per-model ZDR exceptions stage, save and clear as one map (issue #155)', async () => {
+  const scope = makeScope({})
+  const { controller } = makeController({ scope })
+  assert.deepEqual(controller.state().zdrOverrides, [])
+  controller.editZdrOverrides([
+    'deepseek/deepseek-v4.1-flash-fast',
+    'deepseek/deepseek-v4.1-flash-fast',
+    '',
+  ])
+  assert.deepEqual(controller.state().zdrOverrides, ['deepseek/deepseek-v4.1-flash-fast'])
+  assert.equal(controller.state().dirty, true)
+  await controller.save()
+  assert.deepEqual(scope.state.value.zdrOverrides, { 'deepseek/deepseek-v4.1-flash-fast': false })
+  assert.equal(controller.state().dirty, false)
+  // The confirmed draft is dropped, so the list now projects the stored map.
+  assert.deepEqual(controller.state().zdrOverrides, ['deepseek/deepseek-v4.1-flash-fast'])
+
+  // Clearing the exception list writes an explicit empty map: the user layer
+  // shadows a composition base instead of unsetting back into it.
+  controller.editZdrOverrides([])
+  assert.equal(controller.state().dirty, true)
+  await controller.save()
+  assert.deepEqual(scope.state.value.zdrOverrides, {})
+  assert.deepEqual(controller.state().zdrOverrides, [])
+})
+
+test('stored ZDR overrides list only false entries; true entries are inert and not dirty', () => {
+  const scope = makeScope({
+    value: { zdrOverrides: { fast: false, slow: true, bad: 'no', '': false } },
+    user: { zdrOverrides: { fast: false, slow: true, bad: 'no', '': false } },
+  })
+  const { controller } = makeController({ scope })
+  assert.deepEqual(controller.state().zdrOverrides, ['fast'])
+  assert.equal(controller.state().dirty, false)
+  controller.editZdrOverrides(['fast'])
+  assert.equal(controller.state().dirty, false)
+  controller.editZdrOverrides(['fast', 'slow'])
+  assert.equal(controller.state().dirty, true)
+  controller.discard()
+  assert.deepEqual(controller.state().zdrOverrides, ['fast'])
+  assert.equal(controller.state().dirty, false)
+})
+
+test('a ZDR exception staged without touching the zdr toggle still saves', async () => {
+  const scope = makeScope({
+    value: { zdr: true, zdrOverrides: { fast: false } },
+    user: { zdr: true, zdrOverrides: { fast: false } },
+  })
+  const { controller } = makeController({ scope })
+  controller.editZdrOverrides(['slow'])
+  await controller.save()
+  assert.deepEqual(scope.state.value.zdrOverrides, { slow: false })
+  assert.equal(scope.state.value.zdr, true)
 })
 
 test('compact shorthand is case-insensitive and still bounds-checked', async () => {
@@ -2047,9 +2124,43 @@ test('配置未获确认时附宿主原因，未提交密钥就不再提密钥',
   const notice = settingsWriteNotice(state.saveResult, key => zh[key])
   // 这次保存没碰密钥，提示里就不能出现「密钥」——否则会把人引到错误方向。
   assert.doesNotMatch(notice, /密钥/)
-  assert.match(notice, /未写入宿主/)
+  assert.match(notice, /其他插件正在更新或有写入占用配置锁，本次未写入/)
+  assert.match(notice, /重启 DSH 或删除报错中的 \.lock 文件/)
   assert.match(notice, /宿主返回：atomic-write: timed out waiting for the writer lock/)
+  const enNotice = settingsWriteNotice(state.saveResult, key => en[key])
+  assert.match(enNotice, /Another plugin update or write holds the configuration lock; nothing was written/)
+  assert.match(enNotice, /Host returned: atomic-write: timed out waiting for the writer lock/)
   controller.dispose()
+})
+
+test('保存带密钥且遇到写锁超时，同时说明配置与密钥均未写入并附宿主原文', () => {
+  const notice = settingsWriteNotice({
+    config: 'unconfirmed',
+    credential: 'not-issued',
+    issue: undefined,
+    refreshFailed: false,
+    credentialRef: undefined,
+    hostError: 'atomic-write: timed out waiting for the writer lock at C:\\Users\\Admin\\.dsh\\profiles\\web\\package.json.lock',
+  }, key => zh[key])
+  assert.match(notice, /其他插件正在更新或有写入占用配置锁，配置与密钥均未写入/)
+  assert.match(notice, /\.lock 文件/)
+  assert.match(notice, /宿主返回：atomic-write: timed out waiting for the writer lock/)
+})
+
+test('权限不足、上层覆盖与重载失效类宿主拒绝均给出对应可读提示', () => {
+  const base = { config: 'unconfirmed' as const, credential: 'none' as const, issue: undefined, refreshFailed: false, credentialRef: undefined }
+  assert.match(
+    settingsWriteNotice({ ...base, hostError: "EACCES: permission denied, open '/home/user/.dsh/cordis.patch.yml'" }, key => zh[key]),
+    /无写入权限.*宿主返回：EACCES/, 
+  )
+  assert.match(
+    settingsWriteNotice({ ...base, hostError: 'Configuration for "llm-commandcode" is overridden by a home patch or command-line overlay' }, key => zh[key]),
+    /全局配置或启动参数覆盖.*宿主返回：Configuration for/, 
+  )
+  assert.match(
+    settingsWriteNotice({ ...base, hostError: 'Configuration plugin is no longer active' }, key => zh[key]),
+    /刚发生重载.*请刷新页面后重试.*宿主返回：Configuration plugin is no longer active/, 
+  )
 })
 
 test('保存带密钥且配置未获确认时，同时说明配置与密钥都未写入', async () => {
