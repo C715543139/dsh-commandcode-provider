@@ -2,8 +2,8 @@
  * 生产使用现有远端设置／凭据，测试替换这些依赖；不提供跨服务事务。 */
 import { readVisibility } from '../model-visibility.ts'
 import { readableErrorText } from '../readable-error.ts'
-import type { SettingsPageApi, SettingsScope, SettingsScopeSnapshot } from './settings.ts'
-import type { SettingsMutationReport, SettingsPathOp } from './settings-scope.ts'
+import type { SettingsPageApi, SettingsScope, SettingsScopeSnapshot } from './settings-contract.ts'
+import type { SettingsMutationReport, SettingsPathOp } from './settings-contract.ts'
 
 export const DEFAULT_API_KEY_REF = 'COMMANDCODE_API_KEY'
 export interface StoredRule { models: string[]; account: string }
@@ -36,7 +36,7 @@ export interface SettingsWriteResult {
 }
 
 export type SettingsWriteIntent =
-  | { kind: 'save'; ops: readonly SettingsPathOp[]; visibleModels?: readonly string[]; visibleModelsHidden?: readonly string[]; contextWindowOverrides?: Record<string, number>; modelNames?: Record<string, string>; zdrOverrides?: Record<string, boolean>; key?: string }
+  | { kind: 'save'; ops: readonly SettingsPathOp[]; visibleModels?: readonly string[]; visibleModelsHidden?: readonly string[]; contextWindowOverrides?: Record<string, number>; modelNames?: Record<string, string>; zdrOverrides?: Record<string, boolean>; key?: string; keyRef?: string }
   | { kind: 'rename'; ref: string; label: string }
   | { kind: 'remove' | 'cleanup'; ref: string }
   | { kind: 'key'; target: string; value?: string }
@@ -82,8 +82,10 @@ export class SettingsWriter {
   private running = false
   private closed = false
   private readonly facts = new Map<string, CredentialInfo>()
-  /** 每个引用独立的读写世代，防止旧描述覆盖随后确认的凭据修改。 */
-  private readonly factVersions = new Map<string, number>()
+  /** 每个引用独立的写世代（仅在凭据写操作前后递增），防止写前旧描述覆盖写后结果。 */
+  private readonly writeVersions = new Map<string, number>()
+  /** 每个引用最近一次成功落地的刷新世代，防止晚到的旧刷新覆盖更新的刷新结果。 */
+  private readonly factRefreshGen = new Map<string, number>()
   private refreshGeneration = 0
   private refreshFailed = false
 
@@ -132,8 +134,9 @@ export class SettingsWriter {
       ops.push({ op: 'set', path: ['zdrOverrides'], value: owned.zdrOverrides })
     }
     const baseline = new Map(ops.map(op => [op.path[0]!, structuredClone(fieldBaseline(snapshot, op.path[0]!))]))
-    const defaultRef = (owned.kind === 'save' && owned.key !== undefined) || (owned.kind === 'key' && owned.target === 'default')
-      ? this.defaultRef() : undefined
+    const defaultRef = owned.kind === 'save' && owned.key !== undefined
+      ? owned.keyRef ?? this.defaultRef()
+      : owned.kind === 'key' && owned.target === 'default' ? this.defaultRef() : undefined
     return new Promise(resolve => {
       this.pending.push({ command: { intent: owned, ops, baseline, defaultRef }, resolve })
       if (!this.running) void this.drain()
@@ -145,7 +148,8 @@ export class SettingsWriter {
     this.closed = true
     for (const task of this.pending.splice(0)) task.resolve(closedResult())
     this.facts.clear()
-    this.factVersions.clear()
+    this.writeVersions.clear()
+    this.factRefreshGen.clear()
   }
 
   private async drain(): Promise<void> {
@@ -210,9 +214,9 @@ export class SettingsWriter {
     const raw = this.value('credentialCleanupRefs')
     return Array.isArray(raw) ? [...new Set(raw.filter((ref): ref is string => typeof ref === 'string' && ref !== ''))] : []
   }
-  private bump(ref: string): number {
-    const next = (this.factVersions.get(ref) ?? 0) + 1
-    this.factVersions.set(ref, next)
+  private bumpWrite(ref: string): number {
+    const next = (this.writeVersions.get(ref) ?? 0) + 1
+    this.writeVersions.set(ref, next)
     return next
   }
 
@@ -221,22 +225,38 @@ export class SettingsWriter {
     if (this.closed) return false
     const refs = [...new Set([this.defaultRef(), ...this.accounts().flatMap(account => typeof account.apiKeyEnv === 'string' ? [account.apiKeyEnv] : []), ...extra])]
     const generation = ++this.refreshGeneration
-    const versions = new Map(refs.map(ref => [ref, this.bump(ref)]))
+    const startedWriteVersions = new Map(refs.map(ref => [ref, this.writeVersions.get(ref) ?? 0]))
     let success = false
+    let updated = false
     try {
       const response = await this.credentials.describe(refs)
       if (this.closed) return false
-      success = response.ok && refs.every(ref => typeof response.value?.[ref]?.configured === 'boolean')
-      success = success && refs.every(ref => this.factVersions.get(ref) === versions.get(ref))
-      if (success) for (const ref of refs) {
-        if (this.factVersions.get(ref) !== versions.get(ref)) continue
-        const view = response.value![ref]!
-        this.facts.set(ref, { configured: view.configured, writable: view.writable ?? true })
+      const valid = response.ok && refs.every(ref => typeof response.value?.[ref]?.configured === 'boolean')
+      if (valid) {
+        let staleByWrite = false
+        for (const ref of refs) {
+          // 读取期间该引用经历过写操作，旧描述已过时，既不能覆盖 facts 也不算有效回读。
+          if ((this.writeVersions.get(ref) ?? 0) !== startedWriteVersions.get(ref)) {
+            staleByWrite = true
+            continue
+          }
+          // 已有更新的并发刷新落地了更新事实，跳过覆写但视为本次事实已最新，不误报刷新失败。
+          if ((this.factRefreshGen.get(ref) ?? 0) > generation) continue
+          const view = response.value![ref]!
+          this.facts.set(ref, { configured: view.configured, writable: view.writable ?? true })
+          this.factRefreshGen.set(ref, generation)
+          updated = true
+        }
+        success = !staleByWrite
       }
     } catch { /* 未读到新事实时保留最后已确认结果，不猜测不存在。 */ }
-    if (!this.closed && generation === this.refreshGeneration) {
-      this.refreshFailed = !success
-      this.onFactsChanged()
+    if (!this.closed) {
+      if (generation === this.refreshGeneration) {
+        this.refreshFailed = !success
+        this.onFactsChanged()
+      } else if (updated) {
+        this.onFactsChanged()
+      }
     }
     return success
   }
@@ -265,16 +285,17 @@ export class SettingsWriter {
     if (this.closed) { outcome.issue = 'closed'; return }
     if (defaultRef !== undefined && this.defaultRef() !== defaultRef) { outcome.issue = 'target-changed'; return }
     outcome.credentialRef = ref
-    this.bump(ref)
+    this.bumpWrite(ref)
     try {
       const response = value === undefined ? await this.credentials.unset(ref) : await this.credentials.set(ref, value)
       outcome.credential = response.ok ? 'confirmed' : 'unconfirmed'
     } catch { outcome.credential = 'unconfirmed' }
     if (this.closed) { outcome.issue = 'closed'; return }
-    this.bump(ref)
+    this.bumpWrite(ref)
     // 远端写入确认说明引用已修改；后续读回不提供密钥内容校验。
     if (outcome.credential === 'confirmed') {
       this.facts.set(ref, { configured: value !== undefined, writable: this.facts.get(ref)?.writable ?? true })
+      this.factRefreshGen.set(ref, this.refreshGeneration)
       this.onFactsChanged()
     }
     if (defaultRef !== undefined && this.defaultRef() !== defaultRef) outcome.issue = 'target-changed'

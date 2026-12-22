@@ -162,7 +162,9 @@ export function streamErrorToLlmError(value: unknown, fallbackMessage?: string):
   const detail = [stringValue(record?.code), stringValue(record?.type), message]
     .filter((part): part is string => part !== undefined && part !== '')
     .join(' ')
+  // 原始错误仅供分类，不向会话、日志透传网关回显的请求、凭据或未知对象。
   const statusOption = statusCode !== undefined ? { status: statusCode } : undefined
+  const diagnostic = 'Command Code stream error' + (statusCode === undefined ? '' : ' (HTTP ' + statusCode + ')')
 
   if (OUTPUT_LIMIT_REJECTION.test(detail)) {
     // Checked BEFORE the overflow test, and that ordering is the whole point:
@@ -191,7 +193,7 @@ export function streamErrorToLlmError(value: unknown, fallbackMessage?: string):
     // chrome — and it names the recovery the harness is already performing.
     return bilingual(
       CONTEXT_WINDOW_EXCEEDED_CODE,
-      `Command Code stream error: ${message}`,
+      diagnostic,
       'Command Code API 拒绝了这次请求：内容超出模型上下文窗口。正在压缩上下文后重试；如仍失败，请新建会话或减少上下文',
       statusOption,
     )
@@ -208,7 +210,7 @@ export function streamErrorToLlmError(value: unknown, fallbackMessage?: string):
       : (statusCode !== undefined ? retryableStatus : true))
   if (!retryable) {
     return providerError(
-      `Command Code stream error: ${message}`,
+      diagnostic,
       'PROVIDER_STREAM_ERROR',
       statusOption,
     )
@@ -218,13 +220,13 @@ export function streamErrorToLlmError(value: unknown, fallbackMessage?: string):
     const wait = rejection.resetAtMs === undefined ? 0 : Math.min(RETRY_MAX_DELAY_MS, Math.max(1000, rejection.resetAtMs - Date.now()))
     return bilingual(
       rejection.reason === 'rate-limit' ? 'RATE_LIMIT' : THROTTLED_CODE,
-      `Command Code stream error: ${message}`,
+      diagnostic,
       rejection.reason === 'rate-limit' ? 'Command Code 用量窗口已限流，等待恢复' : 'Command Code 请求暂时被限流，正在重试',
       { ...statusOption, ...(wait > 0 ? { providerRetryAfterMs: wait } : {}) },
     )
   }
   return providerError(
-    `Command Code stream error: ${message}`,
+    diagnostic,
     'SERVER',
     statusOption,
   )
@@ -244,7 +246,7 @@ export function streamErrorToLlmError(value: unknown, fallbackMessage?: string):
  */
 export type AccountRotationReason = 'rate-limit' | 'throttled' | 'invalid-credential' | 'unavailable'
 
-interface ParsedProviderError {
+export interface ParsedProviderError {
   root?: Record<string, unknown>
   nested?: Record<string, unknown> | undefined
   code?: string | undefined
@@ -340,7 +342,7 @@ export function parseProviderError(errText: string): ParsedProviderError {
  */
 export type PriorTransportRejection =
   | string
-  | { readonly kind: 'messages-permission' | 'messages-image'; readonly identifier: string }
+  | { readonly kind: 'messages-permission' | 'messages-image' | 'messages-overloaded'; readonly identifier: string }
 
 export function generateHttpError(
   status: number,
@@ -518,22 +520,54 @@ export function generateHttpError(
     )
   }
   if (status === 413) {
-    // Request-body cap (issue #37). Command Code documents no 413 at all, so
-    // without this branch the reader sees a bare "HTTP 413" and no way to tell
-    // it apart from a generic provider failure. Reaching here means the
+    // Request-body cap (issue #37): Command Code enforces a 32 MiB (33,554,432
+    // bytes) whole-body limit, matching Anthropic's API. Reaching here means the
     // adapter already dropped this request's oldest images as far as its
     // budget ladder allows, or the body is large without images at all, so
     // the advice is the only remaining lever the user has.
     return bilingual(
       'PROVIDER_HTTP_ERROR',
       'Command Code API error 413: the request body exceeds the provider\'s size limit'
-      + ' (the cap is undocumented, measured at about 50 MB) — the session history is too large'
+      + ' (32 MiB / 33,554,432 bytes) — the session history is too large'
       + ' to send, usually because of accumulated image attachments. Start a new session, or'
       + ' drop the image-heavy part of this one, and retry',
-      'Command Code API 返回 413：请求体超过服务端的体积上限（官方未公开，实测约 50 MB）'
+      'Command Code API 返回 413：请求体超过服务端的体积上限（32 MiB / 33,554,432 字节）'
       + '——会话历史过大，通常是历史图片累积所致。请新建会话，或移除本会话中图片较多的部分后重试',
       { status: 413 },
     )
+  }
+  if (status === 403) {
+    const refusalCode = providerCode?.toLowerCase()
+    if (refusalCode === 'model_region_unavailable') {
+      return bilingual(
+        'PROVIDER_HTTP_ERROR',
+        'Command Code API error 403 (model_region_unavailable): this model is not served in your region'
+        + ' — other models on your plan still work, and this refused request is not charged',
+        'Command Code API 返回 403（model_region_unavailable）：你所在的地区暂不提供该模型服务——'
+        + '套餐内其他模型仍可正常使用，本次拒绝不扣费',
+        { status: 403 },
+      )
+    }
+    if (refusalCode === 'content_policy_refused') {
+      return bilingual(
+        'PROVIDER_HTTP_ERROR',
+        'Command Code API error 403 (content_policy_refused): the model refused this request under its'
+        + ' content policy — this refused request is not charged',
+        'Command Code API 返回 403（content_policy_refused）：模型依据内容安全策略拒绝了本次请求——'
+        + '本次拒绝不扣费',
+        { status: 403 },
+      )
+    }
+    if (refusalCode === 'upstream_refused') {
+      return bilingual(
+        'PROVIDER_HTTP_ERROR',
+        'Command Code API error 403 (upstream_refused): the upstream provider refused this request'
+        + ' — this refused request is not charged; adjust the prompt or switch to another model',
+        'Command Code API 返回 403（upstream_refused）：上游服务商拒绝了本次请求——'
+        + '本次拒绝不扣费，请调整内容或改用其他模型',
+        { status: 403 },
+      )
+    }
   }
   // 账户额度用尽：上游把唯一可行动的结论写在正文里（实测 2026-10-31，
   // `/provider/v1/chat/completions` 返回 400 + `You have insufficient credits…`），
@@ -582,6 +616,8 @@ export function generateHttpError(
     ? ''
     : priorKind === 'messages-image'
       ? `此前 Messages 接口以 ${priorIdentifier} 拒绝含图请求，已回退 Chat Completions，仍未成功。`
+      : priorKind === 'messages-overloaded'
+        ? `此前 Messages 接口因 ${priorIdentifier} 通道过载，已回退 Chat Completions，仍未成功。`
       : `此前 Messages 接口以 ${priorIdentifier} 拒绝，已回退 CLI 直连，仍未成功。`
   return providerError(
     `Command Code 请求失败（HTTP ${status}）${diagnostic}：`
@@ -868,6 +904,23 @@ export function isMessagesPermissionRejection(
 ): boolean {
   if (status !== 403) return false
   return (parsed.code ?? parsed.type)?.toLowerCase() === 'permission_error'
+}
+
+/**
+ * True when the Messages surface (`/provider/v1/messages`) returned 503
+ * `overloaded_error` (documented as `/messages`-only lane saturation for
+ * dual-endpoint models such as GLM-5.3 Flash, Kimi K3 and DeepSeek V4.1 Flash).
+ *
+ * 职责：在 `protocol: auto` 下仅针对双端点模型做单次 Chat Completions 临时回退，
+ * 不写入含图旁路缓存；仅 `/messages` 模型（Claude）与用户强制指定 `protocol: messages`
+ * 仍保持原通道重试。
+ */
+export function isMessagesOverloadedRejection(
+  status: number,
+  parsed: ParsedProviderError,
+): boolean {
+  if (status !== 503) return false
+  return (parsed.type ?? parsed.code)?.toLowerCase() === 'overloaded_error'
 }
 
 /**

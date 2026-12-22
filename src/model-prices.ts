@@ -52,7 +52,7 @@
  * @module dsh-commandcode-provider/model-prices
  */
 
-import type { CommandCodeModelPrice, CommandCodeModelRates, CommandCodePriceTable } from './usage-wire.ts'
+import type { CommandCodeModelPrice, CommandCodeModelRates, CommandCodePriceTable } from './price-types.ts'
 import { KNOWN_PLANS, PEAK_HOUR_RANGES, dealLabel, isFreeModel } from './capabilities.ts'
 import { PLAN_ORDER } from './plan-tiers.ts'
 
@@ -164,8 +164,9 @@ const MODEL_PRICE_ROWS: readonly ModelPriceRow[] = [
   { id: 'deepseek-v4-flash-vision-exp', rates: [0.15, 0.6, 0.003], peak: [0.3, 1.2, 0.006], allowance: { go: 6, goat: 20, pro: 30 } },
   { id: 'deepseek-v4-pro', rates: [0.66, 1.98, 0.022], peak: [1.32, 3.96, 0.044], allowance: { go: 6, goat: 20, pro: 30 } },
   { id: 'deepseek-v4.1-flash', rates: [0.15, 0.6, 0.003], peak: [0.3, 1.2, 0.006], allowance: { go: 10, goat: 100, pro: 110 } },
-  { id: 'deepseek-v4.1-flash-fast', rates: [0.16, 0.58, 0.016], peak: [0.32, 1.16, 0.032], allowance: { go: 6, goat: 60, pro: 70 } },
-  { id: 'deepseek-v4.1-flash-ultrafast', rates: [2.4, 9.6, 0.048], allowance: { go: 6, goat: 20, pro: 30 } },
+  { id: 'deepseek-v4.1-flash-1214', rates: [0.15, 0.6, 0.003], peak: [0.3, 1.2, 0.006], allowance: { go: 10, goat: 100, pro: 110 } },
+  { id: 'deepseek-v4.1-flash-fast', rates: [0.16, 0.58, 0.016], peak: [0.32, 1.16, 0.032], allowance: { go: 6, goat: 45, pro: 55 } },
+  { id: 'deepseek-v4.1-flash-ultrafast', rates: [1.2, 4.8, 0.024], allowance: { go: 6, goat: 10, pro: 20 } },
   { id: 'ergo-1.0', rates: [1, 3, 0.03], allowance: { go: 6, goat: 20, pro: 30 } },
   { id: 'fugu-ultra', rates: [5, 30, 0.5], allowance: { go: 6, goat: 20, pro: 20 } },
   { id: 'gemini-3.1-flash-lite', rates: [0.25, 1.5, 0.03], allowance: { go: 6, goat: 20, pro: 20 } },
@@ -177,11 +178,12 @@ const MODEL_PRICE_ROWS: readonly ModelPriceRow[] = [
   { id: 'gemini-4-argon', rates: [2, 10, 0.1], allowance: { go: 6, goat: 20, pro: 20 } },
   { id: 'gemini-4-carbon', rates: [2, 10, 0.1], allowance: { go: 6, goat: 20, pro: 30 } },
   { id: 'gemini-4-neon', rates: [3, 15, 0.15], allowance: { go: 6, goat: 20, pro: 20 } },
+  { id: 'gemini-helium', rates: [1.5, 7.5, 0.075], allowance: { go: 6, goat: 15, pro: 25 } },
   { id: 'glm-5', rates: [1, 3.2, 0.2], allowance: { go: 6, goat: 20, pro: 30 } },
   { id: 'glm-5.1', rates: [1.4, 4.4, 0.26], allowance: { go: 6, goat: 20, pro: 30 } },
   { id: 'glm-5.2', rates: [1.4, 4.4, 0.26], allowance: { go: 10, goat: 70, pro: 80 } },
   { id: 'glm-5.2-fast', rates: [3, 10.25, 0.5], allowance: { go: 9, goat: 20, pro: 30 } },
-  { id: 'glm-5.3', rates: [1.4, 4.4, 0.26], allowance: { go: 10, goat: 70, pro: 80 } },
+  { id: 'glm-5.3', rates: [1.4, 4.4, 0.26], allowance: { go: 10, goat: 60, pro: 70 } },
   { id: 'glm-5.3-flash', rates: [0.15, 0.5, 0.03], allowance: { go: 10, goat: 100, pro: 110 } },
   { id: 'glm-5.3-flashx', rates: [0.37, 1.25, 0.075], allowance: { go: 6, goat: 20, pro: 30 } },
   { id: 'glm-5.4', rates: [1.4, 4.4, 0.26], allowance: { go: 6, goat: 15, pro: 25 } },
@@ -199,6 +201,7 @@ const MODEL_PRICE_ROWS: readonly ModelPriceRow[] = [
   { id: 'gpt-6.1-terra', rates: [1, 5, 0.05, 1.25], allowance: { go: 6, goat: 20, pro: 20 }, contextTiers: [{"maxContext":272000,"rates":[1,5,0.05,1.25]},{"rates":[2,7.5,0.1,2.5]}] },
   { id: 'gpt-6.2-astra', rates: [8, 40, 0.4, 10], allowance: { go: 6, goat: 20, pro: 20 }, contextTiers: [{"maxContext":272000,"rates":[8,40,0.4,10]},{"rates":[16,60,0.8,20]}] },
   { id: 'gpt-6.2-sol', rates: [2, 10, 0.1, 2.5], allowance: { go: 6, goat: 20, pro: 20 }, contextTiers: [{"maxContext":272000,"rates":[2,10,0.1,2.5]},{"rates":[4,15,0.2,5]}] },
+  { id: 'gpt-6.3-astra', rates: [8, 40, 0.4, 10], allowance: { go: 6, goat: 20, pro: 20 }, contextTiers: [{"maxContext":272000,"rates":[8,40,0.4,10]},{"rates":[16,60,0.8,20]}] },
   { id: 'grok-4.5', rates: [2, 6, 0.5], allowance: { go: 6, goat: 20, pro: 30 } },
   { id: 'grok-4.6', rates: [2, 6, 0.5], allowance: { go: 6, goat: 20, pro: 30 }, contextTiers: [{"maxContext":200000,"rates":[2,6,0.5]},{"rates":[4,12,1]}] },
   { id: 'grok-4.7', rates: [2, 6, 0.5], allowance: { go: 6, goat: 20, pro: 30 }, contextTiers: [{"maxContext":200000,"rates":[2,6,0.5]},{"rates":[4,12,1]}] },
@@ -211,7 +214,7 @@ const MODEL_PRICE_ROWS: readonly ModelPriceRow[] = [
   { id: 'kimi-k2.7-code', rates: [0.95, 4, 0.19], allowance: { go: 9, goat: 60, pro: 70 } },
   { id: 'kimi-k2.7-code-highspeed', rates: [1.9, 8, 0.38], allowance: { go: 6, goat: 20, pro: 30 } },
   { id: 'kimi-k3', rates: [3, 15, 0.3], allowance: { go: 8, goat: 20, pro: 30 } },
-  { id: 'kimi-k3.1-pro', rates: [2, 10, 0.2], allowance: { go: 6, goat: 20, pro: 30 } },
+  { id: 'kimi-k3.1-pro', rates: [2, 10, 0.2], allowance: { go: 6, goat: 60, pro: 70 } },
   { id: 'ling-3.1-flash', rates: [0.3, 0.9, 0.06], allowance: { go: 6, goat: 100, pro: 110 } },
   { id: 'ling-3.1-flash-1019', rates: [0.3, 0.9, 0.06], allowance: { go: 6, goat: 100, pro: 110 } },
   { id: 'longcat-2.0', rates: [0.3, 1.2, 0.006], allowance: { go: 10, goat: 50, pro: 60 } },
@@ -223,14 +226,14 @@ const MODEL_PRICE_ROWS: readonly ModelPriceRow[] = [
   { id: 'minimax-m3', rates: [0.3, 1.2, 0.06], listRates: [0.6, 2.4, 0.12], allowance: { go: 8, goat: 47, pro: 57 } },
   { id: 'minimax-m3.1-flash', rates: [0.15, 0.6, 0.015], allowance: { go: 6, goat: 20, pro: 30 } },
   { id: 'minimax-m4', rates: [0.8, 3.1, 0.05], allowance: { go: 6, goat: 20, pro: 30 } },
+  { id: 'mistral-5-flash', rates: [0.21, 0.6, 0.025], allowance: { go: 6, goat: 15, pro: 25 } },
+  { id: 'mistral-5-nano', rates: [0.105, 0.3, 0.0125], allowance: { go: 6, goat: 15, pro: 25 } },
   { id: 'mistral-large-4', rates: [1.36, 4.18, 0.14], allowance: { go: 6, goat: 20, pro: 30 } },
   { id: 'muse-ember', rates: [0.1, 0.5, 0.004], allowance: { go: 6, goat: 20, pro: 30 } },
   { id: 'muse-ember-1.1', rates: [0.07, 0.35, 0.002], allowance: { go: 6, goat: 20, pro: 30 } },
   { id: 'muse-spark-1.1', rates: [1.25, 4.25, 0.15], allowance: { go: 6, goat: 20, pro: 20 } },
   { id: 'muse-spark-1.2', rates: [1.25, 4.25, 0.15], allowance: { go: 6, goat: 20, pro: 30 } },
-  { id: 'muse-spark-1.2-contributor', rates: [0.1, 0.2, 0.002], allowance: { go: 6, goat: 20, pro: 30 } },
   { id: 'muse-spark-1.3', rates: [1.25, 4.25, 0.15], allowance: { go: 6, goat: 20, pro: 30 } },
-  { id: 'muse-spark-1.3-contributor', rates: [0.1, 0.2, 0.002], allowance: { go: 6, goat: 20, pro: 30 } },
   { id: 'muse-spark-open', rates: [1.25, 4.25, 0.15], allowance: { go: 6, goat: 20, pro: 30 } },
   { id: 'muse-wonder-1.0', rates: [4, 20, 0.2], allowance: { go: 6, goat: 20, pro: 20 } },
   { id: 'nemotron-3-ultra', rates: [0.6, 2.4, 0.12], allowance: { go: 6, goat: 20, pro: 30 } },
@@ -241,7 +244,7 @@ const MODEL_PRICE_ROWS: readonly ModelPriceRow[] = [
   { id: 'qwen-3.7-flash', rates: [0.03, 0.13, 0.006, 0.038], allowance: { go: 6, goat: 20, pro: 30 }, contextTiers: [{"maxContext":32000,"rates":[0.03,0.13,0.006,0.038]},{"maxContext":256000,"rates":[0.1,0.4,0.02,0.125]},{"rates":[0.2,0.8,0.04,0.25]}] },
   { id: 'qwen-3.7-max', rates: [2.5, 7.5, 0.5, 3.13], allowance: { go: 10, goat: 33, pro: 43 } },
   { id: 'qwen-3.7-plus', rates: [0.4, 1.6, 0.08, 0.5], allowance: { go: 10, goat: 33, pro: 43 }, contextTiers: [{"maxContext":256000,"rates":[0.4,1.6,0.08,0.5]},{"rates":[1.2,4.8,0.24,1.5]}] },
-  { id: 'qwen-3.8-27b', rates: [0.4, 3, 0.04], allowance: { go: 10, goat: 70, pro: 80 } },
+  { id: 'qwen-3.8-27b', rates: [0.4, 3, 0.04], allowance: { go: 6, goat: 15, pro: 25 } },
   { id: 'qwen-3.8-flash', rates: [0.16, 0.47, 0.016], allowance: { go: 6, goat: 20, pro: 30 } },
   { id: 'qwen-3.8-max', rates: [2, 6, 0.25, 2.5], allowance: { go: 7, goat: 20, pro: 30 } },
   { id: 'qwen-3.8-max-0902', rates: [2, 6, 0.25], allowance: { go: 7, goat: 20, pro: 30 } },

@@ -186,6 +186,28 @@ async function flush(): Promise<void> {
 
 // State projection
 
+test('目录重挂载后忽略旧成功、旧失败和销毁后的响应', async () => {
+  for (const fail of [true, false]) {
+    let release!: () => void, calls = 0
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const { controller } = makeController({ api: makeApi({ models: async () => {
+      const n = ++calls
+      if (n === 1) { await gate; if (fail) throw new Error('old') }
+      return { ok: true, value: { models: [{ id: String(n), name: 'test' }] } }
+    } }) })
+    controller.refreshCatalog()
+    await flush()
+    release()
+    await flush()
+    assert.equal(controller.state().catalogModels[0]?.id, '2')
+    assert.equal(controller.state().catalogFailed, false)
+    controller.refreshCatalog()
+    controller.dispose()
+    await flush()
+    assert.equal(controller.state().catalogModels[0]?.id, '2')
+  }
+})
+
 test('reports the API key as unconfigured when no credential is stored', () => {
   const { controller } = makeController()
   const state = controller.state()
@@ -2192,4 +2214,92 @@ test('宿主原文折叠成一行并限长后进入提示', () => {
   assert.match(notice, /…$/)
   assert.ok(notice.length < 340)
   assert.match(notice, /宿主返回：第一段 第二段/)
+})
+
+test('密钥草稿从开始编辑就绑定原凭据引用，换目标后必须重新输入', async () => {
+  const scope = makeScope({ value: { apiKeyEnv: 'OLD' } })
+  const api = makeApi({})
+  const { controller } = makeController({ scope, api })
+  controller.edit('apiKey', 'synthetic')
+  await scope.set('apiKeyEnv', 'NEW')
+  assert.equal((await controller.save())?.issue, 'target-changed')
+  assert.equal(api.store.size, 0)
+  controller.resetField('apiKey')
+  controller.edit('apiKey', 'replacement')
+  assert.equal((await controller.save())?.credential, 'confirmed')
+  assert.ok(api.store.has('NEW'))
+  controller.dispose()
+})
+
+test('写凭据与移除账号清理期间收到并发凭据推送刷新，不误报刷新失败也不中断清理', async () => {
+  const scope = makeScope({
+    value: { accounts: [{ apiKeyEnv: 'EXTRA_REF', label: '副账号' }] },
+    user: { accounts: [{ apiKeyEnv: 'EXTRA_REF', label: '副账号' }] },
+  })
+  const api = makeApi({ store: new Map([['EXTRA_REF', 'secret-extra']]) })
+  const { controller } = makeController({ scope, api })
+  await flush()
+
+  // 模拟 set / unset 后 Host 推送 credentials/record-updated 触发并发 refreshCredentials()。
+  const origSet = api.credentials.set
+  const origUnset = api.credentials.unset
+  const origDescribe = api.credentials.describe
+  const secondRefreshGate = writeGate()
+  let injectConcurrentPush = false
+  let describeSeq = 0
+
+  api.credentials.set = async (ref, value) => {
+    const res = await origSet(ref, value)
+    if (injectConcurrentPush) void controller.refreshCredentials()
+    return res
+  }
+  api.credentials.unset = async ref => {
+    const res = await origUnset(ref)
+    if (injectConcurrentPush) void controller.refreshCredentials()
+    return res
+  }
+  api.credentials.describe = async refs => {
+    const seq = ++describeSeq
+    const res = await origDescribe(refs)
+    if (injectConcurrentPush && seq === 2) {
+      // 让写后刷新（seq=2）稍晚于推送刷新（seq=3）返回，验证两路交错都不误报失败。
+      secondRefreshGate.markStarted()
+      await secondRefreshGate.gate
+    }
+    return res
+  }
+
+  // 1) 写默认密钥时与推送刷新交错
+  injectConcurrentPush = true
+  describeSeq = 0
+  const setPromise = controller.setAccountKey('default', 'synthetic-default')
+  await secondRefreshGate.started
+  secondRefreshGate.release()
+  assert.equal(await setPromise, true)
+  assert.equal(controller.state().accountResult?.refreshFailed, false)
+  assert.equal(controller.state().credentialRefreshFailed, false)
+  assert.equal(controller.state().apiKeyConfigured, true)
+
+  // 2) 移除副账号清理旧凭据时与推送刷新交错
+  describeSeq = 0
+  const removeGate = writeGate()
+  api.credentials.describe = async refs => {
+    const seq = ++describeSeq
+    const res = await origDescribe(refs)
+    if (seq === 1) {
+      // 在 cleanRemoved 的首次 refreshCredentials 期间插入一次推送刷新
+      void controller.refreshCredentials()
+      removeGate.markStarted()
+      await removeGate.gate
+    }
+    return res
+  }
+  const removePromise = controller.removeAccount('EXTRA_REF')
+  await removeGate.started
+  removeGate.release()
+  assert.equal(await removePromise, true)
+  assert.equal(api.store.has('EXTRA_REF'), false, '并发推送刷新不得中断旧凭据清理')
+  assert.equal(controller.state().accountResult?.refreshFailed, false)
+  assert.equal(controller.state().accountResult?.issue, undefined)
+  controller.dispose()
 })
